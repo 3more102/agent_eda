@@ -37,6 +37,30 @@ correct design mistakes.
   project or that workflow. Do not mix generators for one artifact.
 - Use the Agent-EDA `kicad_generation` plugin to run Circuit Synth generation in its
   plugin-owned Python environment.
+- For fully-wired schematics (drawn wires carry the connectivity, not net labels),
+  pass `schematic_placement_config={"route_wires": True}` — this is the default
+  style. Verified 2026-12-16 on KiCad-standard-library designs (sst_2 v4mhz and
+  v5mhz converters): every net matched the canonical JSON by node set, TR1
+  isolation intact, ERC 0, BOM match. Under `route_wires=True` net NAMES become
+  KiCad auto-names (`Net-(X-PadN)`, hierarchy-prefixed) — verify connectivity by
+  node-set matching, never by net name.
+- The auto-router's escape rule (`orientation + 180`) is correct only for symbols
+  following the KiCad-standard convention (file orientation points from the pin tip
+  INTO the symbol body — Device:C pin 1: tip at top, orientation 270). Custom
+  project-local libraries may store the INVERTED convention (orientation points
+  OUTWARD; cllc_1kw_400v.kicad_sym T1: primary tips on the left with orientation
+  180). Inverted pins escape into the symbol body and merge nets across it — on the
+  CLLC board `route_wires=True` shorted T1 primary to secondary (SW_S2/T_SEC_A
+  spanned both sides) while ERC stayed at 0 errors and the BOM stayed intact.
+  Before wiring a custom library, check its convention (left-side pin tip:
+  orientation 0 = KiCad-standard, 180 = inverted); fix the library to the standard
+  convention, or fall back to `route_wires=False` for that design.
+- `route_wires=False` selects the net-label fallback path (0 wires, every pin
+  labeled with its intended net) — the safe mode for inverted-convention custom
+  libraries. For a fully-wired schematic on an inverted library, prefer fixing the
+  library convention; the project-local emitter in
+  [wired-schematic-emission.md](references/wired-schematic-emission.md) is the
+  last resort.
 
 ## Prerequisites
 
@@ -99,6 +123,32 @@ generator contract below.
   report the blocker. Never hide uncertainty with an unrelated symbol or guessed
   connection.
 
+## Market-component annotations for un-qualified parts (honest schematic markup)
+
+When a part is NOT off-the-shelf at the design frequency (e.g. Gen-3 650 V GaN,
+5 MHz NiZn ferrite, 5 MHz isolated gate driver), the .kicad_sch is still useful
+as a simulation-only topology reference. Two rules make it honest:
+
+1. Render VALUES in the .kicad_sch that carry the gap: e.g. `SiC900V_50mOhm_est`
+   (not the Gen-3 650 V GaN the spec card assumes), `5MHz_est` for gate pulses (no
+   IC at 5 MHz), `10u_est` for provisional caps, `SiC1200V_est` for diodes. The
+   description text reaches the canonical `exp<N>.json` but is NOT visible in the
+   rendered .kicad_sch — only the values are. Do not expect the .kicad_sch to
+   carry the full gap list; it cannot.
+2. Add a `SCHEMATIC_NOTE.md` FIRST in the schematic folder that explicitly lists:
+   (a) what is off-the-shelf today (SiC 900 V MOSFET class, SiC Schottky, C0G
+   ceramics, provisional caps), (b) what is NOT (Gen-3 GaN, 5 MHz ferrite, 5 MHz
+   driver, 5 MHz isolated gate IC), (c) what is verified (ERC, topology) vs
+   unverified (Vout, ripple, efficiency, full-converter). Set the root schematic
+   title_block title to the project + "Simulation Only" so the sheet is honest
+   on the face. Never rely on the .kicad_sch to carry the disclaimer — KiCad
+   has no "NOT off-the-shelf" symbol style.
+
+Failure mode this catches: a schematic generated with all-`ideal_sw` /
+`ideal_d` values looks complete and lets the user claim it is a hardware-ready
+design. It is not. The honest artifact carries real-part values and a
+sidecar disclaimer.
+
 ## Procedure
 
 1. **Inspect the project.** Read its instructions and existing source. Keep all files
@@ -112,16 +162,35 @@ generator contract below.
    library and one footprint-table row per footprint library, idempotently. Before
    importing circuit-synth, set `KICAD_SYMBOL_DIR` to include stock KiCad symbols and
    the current circuit's generated libraries.
-3. **Resolve every part.** Run the resolver with the Python path returned by
+3. **Resolve every part — and build the availability matrix first.** Run the resolver with the Python path returned by
    `kicad_schematic_setup` as
    `<PLUGIN_PYTHON> -m circuit_synth.kicad.resolve_components <Part1> <Part2> ...`
    to find exact KiCad symbols. Match any alternate symbol to authoritative package
    and pin evidence. Audit the resolver's physical pin numbers against both the
    datasheet pinout and footprint pad numbers; do not infer correspondence from
    symbol pin order or the pin's KiCad electrical-type label alone.
-   Verify each footprint exists. If a symbol is genuinely missing, stop unless the
-   user authorizes a project-local, clearly marked preliminary symbol derived from
-   reviewed datasheet data.
+   Resolve symbol IDs and footprint IDs independently; a symbol resolver's default
+   footprint is only a candidate. If an exact purchasing MPN is not found, inspect
+   installed family symbols for package-level names that omit ordering suffixes
+   (for example, `ATmega328P-A` versus purchasing MPN `ATmega328P-AU`). Verify the
+   package and complete pin map before using that symbol, and retain the exact MPN
+   in the value/BOM. Copy footprint identifiers from actual lookup results rather
+   than constructing punctuation or package names from memory. Verify each
+   footprint exists before generation.
+   Before writing `generate.py`, run the resolver for EVERY BOM part and tabulate the
+   result: ref → resolved symbol → package → pin count → status (resolved / family
+   candidate / genuinely missing). A genuinely missing part — no stock symbol and
+   no family equivalent to substitute — is a decision, not a build-time choice:
+   present it to the user with explicit options BEFORE generating (author
+   project-local preliminary symbols from the reviewed datasheet — user-authorized
+   only; build with the part marked NOT-BUILT; or stop). Never silently author a
+   missing symbol, never substitute a wrong-pinout family symbol (e.g. a 24-pin
+   full-featured USB-C receptacle for a 16-pin USB 2.0 receptacle), and never
+   present an incomplete schematic as complete. If the decision window times out
+   or returns unanswered, present the status AS-IS with the open decision
+   explicitly listed and stop — do not adopt your own choice as the user's answer.
+   If a symbol is genuinely missing and the user has not authorized a project-local
+   preliminary symbol, stop and report the blocker.
 4. **Write and run the generator.** Save `generate.py` and all outputs together in
    `generated/<circuit>/schematic/`. Derive output paths from `__file__`, not the
    process working directory. Reuse project libraries and bundle every non-stock
@@ -132,19 +201,36 @@ generator contract below.
    each functional block. Use globally unique reference designators. Pass signal nets
    between blocks intentionally; use global power symbols for global rails rather than
    ordinary child signal ports.
-4. **Verify the output.** Check generation status, project files, hierarchy,
+6. **Verify the output.** Check generation status, project files, hierarchy,
    symbol/footprint resolution, netlist, schematic render, and fresh ERC. Compare the
-   exported netlist against the approved pin-to-net connectivity, then visually inspect
+   exported netlist against the approved pin-to-net connectivity AND against the approved
+   design's component/topology manifest (driver class, per-leg cap count, divider values,
+   bulk-cap/aux-rail set, every reviewed-design component present with its reviewed value —
+   an ERC pass cannot detect a generator that silently drops a reviewed-design element).
+   Then visually inspect
    the rendered sheet for legible labels, recognizable symbols, and missing or
-   unintended connections. Fix source or library issues, regenerate, and rerun affected
-   checks. Continue this repair loop before handing off whenever the finding is
-   resolvable; a successful generator run is not completion while ERC design errors
-   remain. If a blocker cannot be resolved, label the artifact unverified and state the
-   remaining findings rather than presenting it as done. Never hand-edit generated
-   `.kicad_sch` files to hide a source error. Do not alter circuit connectivity solely
-   to silence ERC; for an unused pin or a stock-symbol electrical-type mismatch, use a
-   datasheet-correct symbol and explicit no-connect representation, or report the
-   generator limitation and keep the schematic stage unverified until resolved.
+   unintended connections. For schematics with an isolation barrier (transformer,
+   gate-bias modules, digital isolators), additionally classify every net as primary,
+   secondary, or bridging using the procedure in
+   `eda-design-workflow/references/primary-secondary-isolation-audit.md` — flag any
+    net that connects a primary-side-only component to a secondary-side-only component
+    (other than the known bridging components). Treat ERC `multiple_net_names` as a
+    net-correctness red flag, not a cosmetic warning: the sheet generator can emit
+    duplicate `hierarchical_label` blocks in child sheets that merge two logical nets
+    into one exported net — e.g. a primary switch-node net carrying the secondary
+    bridge's MOSFETs. Before handoff, list the (ref, pin) membership of each
+    barrier-relevant net in the exported kicadsexpr netlist (split on
+    `(net\n\s*\(code`, regex name/ref/pin) and confirm each net carries only its
+    intended side (references/isolation-barrier-netlist-audit.md). Fix source or library issues,
+   regenerate, and rerun affected checks. Continue this repair loop before handing off
+   whenever the finding is resolvable; a successful generator run is not completion
+   while ERC design errors remain. If a blocker cannot be resolved, label the artifact
+   unverified and state the remaining findings rather than presenting it as done. Never
+   hand-edit generated `.kicad_sch` files to hide a source error. Do not alter circuit
+   connectivity solely to silence ERC; for an unused pin or a stock-symbol
+   electrical-type mismatch, use a datasheet-correct symbol and explicit no-connect
+   representation, or report the generator limitation and keep the schematic stage
+   unverified until resolved.
 7. **Report and stop at the schematic checkpoint.** Give artifact paths,
    validated/preliminary status, component and net summary, pin and footprint
    coverage, and a user-readable ERC result. If layout is requested later, assess the
@@ -183,7 +269,7 @@ def main():
     result = SchematicGenerator(str(out.parent), out.name).generate_project(
         json_file=str(json_path), force_regenerate=True, generate_pcb=False,
         placement_algorithm="hierarchical",
-        schematic_placement="connection_aware",
+        schematic_placement_config={"route_wires": True},
     )
     if not result.get("success", True):
         raise RuntimeError(result.get("error", "KiCad generation failed"))
@@ -240,12 +326,75 @@ copy; sync and review the vendored source before releasing those later changes.
 - Keep all generated files co-located with `generate.py`, including root/child
   `.kicad_sch`, `.kicad_pro`, `.net`, JSON, and verification evidence. The native
   schematic suffix is `.kicad_sch`.
+- Pass Net instances through helper functions unchanged (never reconstruct a net from a
+  name inside a helper). A helper that mints a fresh net from a name splits hierarchical
+  net identity: the sheet-root net and every other consumer keep different identities and
+  the child sheet quietly loses connectivity — ERC may still pass.
+- In a child `@circuit` sheet, wire connector/IC pins to the net by literal net name
+  (e.g. `j["Pin_1"] += net("PWM_A")`), not by re-wrapping the sheet parameter object
+  passed in the signature (`net(pwm_a)`). The JSON netlist records the correct
+  pin-to-net mapping either way, but the generated `.kicad_sch` silently drops the
+  wires/hierarchical ports for the parameter-object-wired pins — they land on wrong or
+  unexposed flat nets (e.g. J11 pins resolving to the neighboring FE_HO/12V_AUX nets)
+  while ERC stays green. Verify the exported netlist pin-to-net mapping
+  (`kicad-cli sch export netlist --format kicadsexpr`) against the intended connectivity
+  after every regeneration; do not trust JSON or ERC alone.
+- Board-facing connectors (FPGA-CTRL headers, bench adapters) must be exposed at the
+  root sheet — boundary pins plus matching root labels — so their pins appear as root
+  nets in the exported netlist. A connector whose pins wire to local-sheet-only nets
+  looks wired in the JSON subcircuit but is wired to nothing at board level; connector
+  pins then resolve to `Net-(<REF>-Pin_<n>)` flat names or silently merge into a
+  neighboring net, and ERC stays green. Pass those nets explicitly from root `build()`
+  as child-sheet parameters AND expose them at root; verify the header pins appear under
+  root-level net names in the netlist after regeneration.
+- Auto-incrementing reference counters must not collide with explicitly-named components.
+  A helper that auto-increments refs (e.g. a `_dcap` counter yielding C163) silently
+  overwrites a same-numbered explicit cap. Keep explicit refs out of the counter's range,
+  or verify post-generation that every intended reference appears exactly once in the netlist.
+- When a transformer-primary node carries a separate shunt element (e.g. a Lm/magnetising-current shunt in parallel with the ideal primary), the shunt reference must not collide with the transformer's own node/pin naming in the schematic generator. The verified fix is to use a distinct reference designator for the shunt (e.g. `LM1` rather than `LM` when the transformer is `TR1` and the net/pin naming may auto-extract `LM` from the transformer value string) and to add the shunt as its own `Component` instance rather than duplicating the value into the transformer's symbol field. Apply the same rule when changing a value inside the transformer's `value=` field — a shunt value embedded in the transformer string collides with the transformer's net-resolution logic. Renaming the shunt and keeping it as a separate sym resolves the collision in the generated `.kicad_sch`; verify the shunt reference appears in the exported netlist after regeneration.
+- In KiCad 10, `lib_symbol_issues` / `footprint_link_issues` (project-local symbol/footprint
+  table mismatch) are environmental — KiCad 10 keeps the library tables in user config, not
+  in the project, so the standard `.kicad_pro` pinned_symbol_libs declaration often does not
+  silence them. Classify these as accepted-cosmetic and document; do not chase them or
+  remove the project-local declaration just to reduce the count.
 - Bundle every referenced non-stock `.kicad_sym` and `.pretty` library under
   `schematic/libraries/`. Point project-local `sym-lib-table` and `fp-lib-table`
   entries to `${KIPRJMOD}/libraries/...`; preserve stock library entries. Recheck
   these tables after every regeneration and verify the project works without relying
   on an upstream custom library directory. If the generator rewrites custom symbol
   entries to a stock-library path, restore the project-local paths before ERC.
+- The built-in circuit-synth generator silently drops the standard `datasheet=`
+  constructor argument — `_extra_fields` (MPN, Manufacturer, custom keys) reach
+  the schematic instance, the standard kwarg does not. Pass the datasheet URL as a
+  custom `"Datasheet"` field in the kwargs instead; the component's public
+  `Component(datasheet=...)` is a no-op in the generated instance.
+- Verification artifacts go stale on every regeneration. Re-export the netlist with
+  `kicad-cli sch export netlist --format kicadsexpr` (--format json is unsupported and exits 2),
+  re-run ERC, and re-run any connectivity/geometry
+  audit before citing them — a passing audit of a stale exported netlist proves
+  nothing about the regenerated schematic. A BOM/assignment change requires one
+  regeneration pass: the .kicad_sch and the BOM must both come from the same pass.
+  For a CONTROLLED REVISION of an already-generated schematic (defect-origin
+  cross-check across frozen deliverables vs live generator, value-revert detection,
+  per-revision isolation audit, SPICE-mapping equivalence), follow the 'Controlled
+  revision' section of references/targeted-verification-pass.md.
+- Supervisor output semantics (LM809, LM810, MAX809, etc.): check the datasheet exhaustively, not the family-level claim. Verify the output stage — e.g. TI LM809 is an active-low supervisor whose RESET pin stops sinking below ~1 V VCC, and the datasheet (Figure 7) explicitly recommends a 100 kΩ resistor from RESET to GND when the downstream input is a high-impedance CMOS device (e.g. Si8271 EN, ISO6440 EN2). Do NOT add an external pull-up to an active-low supervisor output — that adds contention on an actively-driven line; the datasheet's own recommendation is a pull-DOWN, not a pull-up. Wire the active-low RESET directly to the downstream active-high EN input: good rail → RESET HIGH → EN HIGH → driver enabled; bad rail → RESET LOW → EN LOW → driver disabled. Validate netlist membership: `/<NET>` lists the supervisor pin, every EN input, and the pull-down (if any) — confirm no unintended extra components.
+- **Raw silicon die vs module:** a KiCad `MCU_Espressif:ESP32-S3` symbol is the QFN-56 7×7 mm die. The designed part (ESP32-S3-WROOM-1) is an 18.5×25.5 mm RF module with an antenna keep-out and a different pinout. Do not wire the module design as if the chip were the module; if the module symbol is genuinely missing from the library, present it as an open decision rather than silently substituting the chip symbol. Same for different-pinout connector variants (e.g. a 24-pin full-featured USB-C receptacle vs a 16-pin USB 2.0 receptacle — the Hroparts TYPE-C-31-M-12 is 16-pin with duplicated D+/D− contacts at A6/B6 and A7/B7; do NOT substitute the stock 24-pin symbol) — the pinout does not match, so the stock symbol is not a family equivalent.
+- ESP32-S3-WROOM-1 module pinout: the module datasheet (not the raw chip datasheet) defines the 1-41 module pin numbering; USB D+/D− are pins 14/13 (IO20/IO19), EN is pin 3, 3V3 is pin 2, strapping pins IO45/IO46 (pins 25/26) and IO0 (pin 27) must NEVER be pulled up or driven HIGH at reset (do not connect), and the antenna is on the module (do not wire a separate antenna connector). Verify the module pinout from the official Espressif datasheet (documentation.espressif.com; mouser.com returns exit 92 with TLS block) before generating. Use the pcb_workflow venv (`/home/boltzmann17/Pcb_eda/tools/tool_environments/pcb_workflow/.venv/bin/python`, pymupdf 1.28.2) to extract PDF text — the verified path for datasheet/design-PDF text. The plugin Python itself ships neither fitz/pymupdf nor pypdf. Do not guess the module pinout from the chip datasheet.
+- Wire escapes are convention-sensitive, not net-count-sensitive: the router
+  escapes at `orientation + 180`, which is correct for KiCad-standard symbols and
+  INVERTED for custom symbol libraries that store orientation pointing outward
+  (see When-to-use). On the CLLC board `route_wires=True` shorted T1 primary to
+  secondary with ERC 0 errors and an intact BOM; on the sst_2 converters the same
+  code produced exact connectivity. ERC and the layout score/legal report catch
+  NEITHER failure — the exported netlist is the only signal. After every
+  generation, export the netlist (`kicad-cli sch export netlist --format
+  kicadsexpr`) and confirm each net's (ref, pin) membership against the canonical
+  JSON by NODE-SET matching (net names are auto-generated under wires). Also
+  compare component ref sets: a missing symbol library drops components from the
+  sheet with only an ERROR log line while generation still reports success (CLLC:
+  25 of 123 components silently dropped). Do not hand-edit the `.kicad_sch` to
+  hide a mismatch — fix the source and regenerate.
 
 ## References
 
@@ -257,12 +406,22 @@ Read only the reference matching the issue:
   [hierarchical-erc-debug.md](references/hierarchical-erc-debug.md).
 - Exact symbol/footprint and verification gate for small regulators:
   [exact-part-symbol-and-verification-gate.md](references/exact-part-symbol-and-verification-gate.md).
+- Cap worst-case CEFF calculation:
+  [cap-eff-c-bias-derating.md](references/cap-eff-c-bias-derating.md).
 - Isolated current/temperature sensor circuits:
   [isolated-sensor-generation-pitfalls.md](references/isolated-sensor-generation-pitfalls.md).
 - Focused verification when the project suite does not cover the changed artifact:
   [ad-hoc-sidecar-verification.md](references/ad-hoc-sidecar-verification.md).
+- Post-generation targeted verification before freeze (LM809 semantics, NTC part number, bleeder derating, ADP7142 CEFF with manufacturer data, insulation working-voltage ratings, full regeneration + connectivity equivalence):
+  [targeted-verification-pass.md](references/targeted-verification-pass.md).
 - For uncertain circuit-synth API signatures, consult the installed package's
   canonical API reference (`llm.txt` and `GENERATE_PY_REFERENCE.md`) when present.
+- Project-local preliminary symbol format fixes, datasheet extraction recipe,
+  and verified pinouts (TPS63021DSJR, BH1750FVI-TR, INMP441, ESP32-S3-WROOM-1,
+  Hroparts TYPE-C-31-M-12, JST PHR-3):
+  [project-local-symbol-formats.md](references/project-local-symbol-formats.md).
+- Design-vs-spec verification (PDF sign-off memo, open-item sign-off, fresh
+  netlist cited): [design-vs-spec-verification.md](references/design-vs-spec-verification.md).
 
 ## Verification
 
@@ -274,15 +433,25 @@ unrecorded temporary check.
 1. Confirm the generator exited successfully and its result reports success. Confirm
    the root and child schematics, project, netlist, generator, and required libraries
    exist and are non-empty.
-2. Confirm the hierarchy matches the functional blocks and generation used
-   `placement_algorithm="hierarchical"` plus `schematic_placement="connection_aware"`.
+2. Confirm the hierarchy matches the functional blocks and the generation used
+   `placement_algorithm="hierarchical"` plus
+   `schematic_placement_config={"route_wires": True}` (wired default), or
+   `{"route_wires": False}` only for designs whose custom symbol library stores the
+   inverted orientation convention. Do not accept a 0-ERC report as proof of
+   connectivity — export the netlist and confirm each net's (ref, pin) membership
+   against the canonical JSON by node-set matching, and confirm no component ref
+   is missing from the netlist.
 3. Run machine-readable ERC on the root schematic, for example `kicad-cli sch erc
    --format json -o <verification>/erc.json <root>.kicad_sch`. Classify every finding
    as a design error, permitted datasheet no-connect, or environment/library note. Fix
    design errors and actionable library issues in the source, regenerate, then rerun
    checks. Do not export or hand off a schematic with unresolved design errors. Limit
    the repair loop to three iterations; save each report and count change, then report
-   remaining violations verbatim as blockers.
+   remaining violations verbatim as blockers. Inspect `ignored_checks` and any
+   exclusions in the report alongside violation counts; state which checks were
+   disabled by defaults versus project-specific settings, because zero reported
+   violations does not establish that every available rule ran.
+   (Hard false-green: an empty netlist/BOM export with "0 violations" means the custom symbols were rejected by the parser — fix types/pin numbers, never report a pass. See references/preliminary-symbol-erc.md)
 4. Render the current schematic with `kicad-cli sch export svg` or PDF and inspect it.
    Confirm the netlist has expected references and nets, every component has a valid
    footprint, and every physical IC pin is connected or explicitly NC. Verify bundled

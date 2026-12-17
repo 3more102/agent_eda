@@ -9,6 +9,16 @@ Use this checklist for small regulator/converter schematics:
 5. Run the canonical verifier in default workspace mode as well. Separate target-circuit status from unrelated legacy-circuit failures.
 6. Report PySpice/ngspice validation separately from KiCad/ERC validation. An ideal behavioral stand-in validates only its declared boundary, not the real switching IC.
 
+## Footprint name verification (before generation)
+
+A footprint string in `generate.py` is only a candidate — the exact footprint file must exist in the installed library. Verify by listing the library before committing:
+
+```bash
+ls /usr/share/kicad/footprints/<Library>.pretty/ | grep -iE '<pattern>'
+```
+
+For capacitor footprints the naming convention doubles the part sizes (`C_1210_3225Metric` = 3.2mm × 2.5mm, `C_1206_3216Metric` = 3.2mm × 1.6mm); `C_1206_3225Metric` does NOT exist and silently ships as a broken ERC warning. Confirm the actual `.kicad_mod` file exists (e.g. `ls .../C_1206_3216Metric.kicad_mod`) — do not infer from package-size names or from memory. ERC then surfaces the missing footprint as `footprint_link_issues` warnings; such warnings are actionable, not cosmetic, because they hide a broken footprint.
+
 Typical honest status format:
 
 - Simulation: passed for explicitly declared scoped boundary.

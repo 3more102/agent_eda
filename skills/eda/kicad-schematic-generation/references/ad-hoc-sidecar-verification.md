@@ -19,6 +19,31 @@ a substitute for the canonical suite when one exists.
 9. Keep commands and relevant outputs as verification evidence. Temporary
    render files may be removed after confirming the render succeeded.
 
+## Exported-netlist connectivity checks
+
+1. Export a fresh netlist from the root schematic with
+   `kicad-cli sch export netlist -o <verification>/exported.net <root>.kicad_sch`;
+   do not verify only the generator's source JSON or an older generated `.net`.
+2. Build expected sets of `(reference, physical pin number)` for each intended
+   net. Check critical interfaces independently against requirement-derived
+   pin assignments, not solely a second serialization of generator inputs.
+3. Compare complete net membership as well as names. KiCad may rename local
+   wires to `Net-(...)`; accept a renamed net only when its complete physical
+   pin set equals the expected set. Checking only that expected pins appear
+   somewhere misses unintended extra connections or shorts.
+4. Verify intentional no-connect pins separately: they must be absent from
+   connected nets or present only in exporter-designated unconnected entries.
+   Do not change their electrical types to manufacture a clean report.
+5. Exclude logical ERC markers such as `PWR_FLAG` from physical-pin and BOM
+   totals; KiCad may omit them from exported netlists. Check their supply-source
+   role through native schematic inspection and ERC instead.
+6. Resolve every physical component's footprint and check symbol-pin-to-pad
+   coverage, including intentionally unused pins. Record land-pattern geometry
+   review separately; matching pad numbers does not establish package geometry.
+7. Compute declared counts from the checks actually performed. Keep connected
+   physical pins, intentional NC pins, independent requirements, and physical
+   components as separate totals so logical markers cannot inflate coverage.
+
 ## Status semantics
 
 - `FOCUSED_VERIFY_PASS` means the changed artifacts execute, parse, render, and run their scoped checks.
