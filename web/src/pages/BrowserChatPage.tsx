@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useSearchParams } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 
 import { ChatSessionList } from "@/components/ChatSessionList";
 import { ChatSidebar } from "@/components/ChatSidebar";
@@ -22,6 +22,12 @@ import { generateChannelId } from "@/lib/chat-channel-id";
 import { GatewayClient, type ConnectionState } from "@/lib/gatewayClient";
 import { readStoredWorkspace, writeStoredWorkspace } from "@/lib/chat-workspaces";
 import { readChatPanelCollapsed, toggleChatPanelCollapsed } from "@/lib/chat-panel-collapsed";
+import {
+  buildBoardViewerTarget,
+  extractKicadPcbMatches,
+  getKicadPcbFileName,
+  resolveWorkspaceRelativePath,
+} from "@/lib/kicad-pcb";
 import { PluginSlot } from "@/plugins";
 
 interface TranscriptRow {
@@ -108,6 +114,7 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
   const { t } = useI18n();
   const { setTitle } = usePageHeader();
   const { profile } = useProfileScope();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const resumeParam = searchParams.get("resume");
   const [connectionAttempt, setConnectionAttempt] = useState(0);
@@ -144,6 +151,11 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
   const pinnedToBottomRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const profileRef = useRef(profile);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   const channel = useMemo(
     () => generateChannelId(`${resumeParam ?? ""}\0${profile ?? ""}`),
@@ -474,6 +486,39 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
     setWorkspaceByProfile((current) => ({ ...current, [workspaceScope]: cwd }));
   }, [profile, workspaceScope]);
 
+  const openInBoardViewer = useCallback(
+    (filePath: string) => {
+      const trimmed = filePath.trim();
+      let candidatePath = trimmed;
+      if (!/[\\/]/.test(trimmed)) {
+        const targetName = getKicadPcbFileName(trimmed).toLowerCase();
+        const history = messagesRef.current;
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const text = history[i]?.content;
+          if (!text) continue;
+          const matches = extractKicadPcbMatches(text);
+          const fullMatch = [...matches]
+            .reverse()
+            .find((m) => /[\\/]/.test(m.path) && getKicadPcbFileName(m.path).toLowerCase() === targetName);
+          if (fullMatch) {
+            candidatePath = fullMatch.path;
+            break;
+          }
+        }
+      }
+      const sessionId = activeSessionRef.current?.storedId || resumeParam || undefined;
+      const resolvedPath = sessionId
+        ? candidatePath
+        : resolveWorkspaceRelativePath(candidatePath, workspaceCwd);
+      const target = buildBoardViewerTarget(resolvedPath, {
+        profile: profile || undefined,
+        sessionId,
+      });
+      navigate(target.url, { state: { ...target.state, workspaceCwd } });
+    },
+    [navigate, profile, resumeParam, workspaceCwd],
+  );
+
   const sidebar = (
     <>
       <div className="shrink-0 border-b border-border/60">
@@ -653,7 +698,11 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
                         <div className="min-w-0 flex-1 pt-1">
                           <div className="mb-2 text-xs font-semibold text-text-secondary">Agent EDA</div>
                           {message.content ? (
-                            <Markdown content={message.content} streaming={message.streaming} />
+                            <Markdown
+                              content={message.content}
+                              streaming={message.streaming}
+                              onOpenBoardViewer={openInBoardViewer}
+                            />
                           ) : message.streaming ? (
                             <div className="flex items-center gap-1 py-1" aria-label="Agent EDA is thinking">
                               <span className="size-1.5 animate-pulse rounded-full bg-primary/70" />

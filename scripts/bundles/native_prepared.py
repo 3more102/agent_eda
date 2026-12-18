@@ -42,39 +42,47 @@ def _digest(path: Path) -> str:
 
 def _source_digest(code: Path) -> str:
     """Ignore only assembly-owned products, leaving admitted source immutable."""
-    project = tomllib.loads((code / "pyproject.toml").read_text(encoding="utf-8-sig"))["project"]
+    from pm.filesystem import long_root
+
+    walk_code = long_root(code)
+    project = tomllib.loads((walk_code / "pyproject.toml").read_text(encoding="utf-8-sig"))["project"]
     dist = re.sub(r"[-_.]+", "_", project["name"])
     generated = {"install-stamp.json", "hermes_cli/tui_dist", "hermes_cli/web_dist", "apps/desktop/dist-webapp",
                  f"{dist}-{project['version']}.dist-info"}
     files = {}
-    for directory, dirs, names in os.walk(code):
+    for directory, dirs, names in os.walk(walk_code):
         dirs[:] = [name for name in dirs if name != "__pycache__"
-                   and (Path(directory) / name).relative_to(code).as_posix() not in generated]
+                   and (Path(directory) / name).relative_to(walk_code).as_posix() not in generated]
         for name in dirs:
             path = Path(directory) / name
             if path.is_symlink():
-                files[path.relative_to(code).as_posix()] = os.readlink(path)
+                files[path.relative_to(walk_code).as_posix()] = os.readlink(path)
         for name in names:
             path = Path(directory) / name
-            relative = path.relative_to(code).as_posix()
+            relative = path.relative_to(walk_code).as_posix()
             if relative not in generated:
                 files[relative] = os.readlink(path) if path.is_symlink() else _digest(path)
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
 def _owned(path: Path, out: Path) -> None:
-    if not path.is_absolute() or not path.exists() or not path.resolve().is_relative_to(out):
+    from pm.filesystem import long_root
+
+    long_path = long_root(path)
+    long_out = long_root(out).resolve()
+    if not path.is_absolute() or not long_path.exists() or not long_path.resolve().is_relative_to(long_out):
         raise ValueError(f"missing or escaped prepared path: {path}")
 
 
 def _check_links(path: Path, out: Path) -> None:
-    from pm.filesystem import is_junction
+    from pm.filesystem import is_junction, long_root
 
-    for directory, dirs, files in os.walk(path):
+    long_out = long_root(out).resolve()
+    for directory, dirs, files in os.walk(long_root(path)):
         for name in dirs + files:
             entry = Path(directory) / name
             if entry.is_symlink() or is_junction(entry):
-                _owned(entry, out)
+                _owned(entry, long_out)
 
 
 def _input_paths(inputs: AgentInputs, out: Path) -> list[Path]:

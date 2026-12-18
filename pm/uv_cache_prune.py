@@ -55,6 +55,9 @@ def prune_uv_cache_to_lock(cache: Path, source_repo: Path) -> int:
     unknown layouts, never for identifiable stale pins. Links left without a
     target go too. Returns the pruned entry count for the build log.
     """
+    from pm.filesystem import long_root, remove_tree
+
+    cache = long_root(cache)
     keep = lock_package_names(source_repo)
     dist_info = re.compile(r"([A-Za-z0-9_.]+?)-\d[^-]*\.dist-info")
 
@@ -73,13 +76,19 @@ def prune_uv_cache_to_lock(cache: Path, source_repo: Path) -> int:
                 continue
             name = dist_name(bucket)
             if name is not None and name not in keep:
-                shutil.rmtree(bucket, ignore_errors=True)
+                try:
+                    remove_tree(bucket)
+                except OSError:
+                    pass
                 pruned += 1
     for family_dir in (*cache.glob("wheels-v*/pypi"), *cache.glob("sdists-v*/pypi")):
         if not family_dir.is_dir():
             continue
         for entry in family_dir.iterdir():
             if entry.is_dir() and _normalized(entry.name) not in keep:
-                shutil.rmtree(entry, ignore_errors=True)
+                try:
+                    remove_tree(entry)
+                except OSError:
+                    pass
                 pruned += 1
     return pruned + _drop_dangling_links(cache)

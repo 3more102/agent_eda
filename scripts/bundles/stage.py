@@ -23,13 +23,15 @@ def main(argv=None) -> int:
     parser.add_argument("--tui", type=Path)
     parser.add_argument("--web", type=Path)
     args = parser.parse_args(argv)
-    if bool(args.tui) != bool(args.web):
-        parser.error("supply both --tui and --web products, or neither to build them")
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").unlink(missing_ok=True)
-    if args.tui is not None:
-        args.frontends = {"tui": args.tui.resolve(), "web": args.web.resolve()}
+    if args.tui is not None or args.web is not None:
+        args.frontends = {
+            name: product.resolve()
+            for name, product in (("tui", args.tui), ("web", args.web))
+            if product is not None
+        }
         return stage_native(args)
     node = shutil.which("node")
     if node is None:

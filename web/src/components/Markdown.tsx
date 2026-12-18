@@ -1,4 +1,11 @@
-import { useMemo, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
+import { BoardViewerIconButton, KicadPcbText } from "@/components/BoardViewerIconButton";
+import {
+  decodeFileUriToPath,
+  extractStandaloneKicadPcbPath,
+  isKicadPcbPath,
+  type BoardViewerTargetOptions,
+} from "@/lib/kicad-pcb";
 
 /**
  * Lightweight markdown renderer for LLM output.
@@ -13,10 +20,14 @@ export function Markdown({
   content,
   highlightTerms,
   streaming,
+  onOpenBoardViewer,
+  boardViewerContext,
 }: {
   content: string;
   highlightTerms?: string[];
   streaming?: boolean;
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const blocks = useMemo(() => parseBlocks(content), [content]);
   const caret = streaming ? <StreamingCaret /> : null;
@@ -29,6 +40,8 @@ export function Markdown({
           block={block}
           highlightTerms={highlightTerms}
           caret={caret && i === blocks.length - 1 ? caret : null}
+          onOpenBoardViewer={onOpenBoardViewer}
+          boardViewerContext={boardViewerContext}
         />
       ))}
       {blocks.length === 0 && caret}
@@ -160,17 +173,25 @@ function Block({
   block,
   highlightTerms,
   caret,
+  onOpenBoardViewer,
+  boardViewerContext,
 }: {
   block: BlockNode;
   highlightTerms?: string[];
   caret?: ReactNode;
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   switch (block.type) {
     case "code":
       return (
         <pre className="bg-secondary/60 border border-border px-3 py-2.5 text-xs font-mono leading-relaxed overflow-x-auto">
           <code>
-            {block.content}
+            <KicadPcbAnnotatedText
+              text={block.content}
+              onOpenBoardViewer={onOpenBoardViewer}
+              boardViewerContext={boardViewerContext}
+            />
             {caret}
           </code>
         </pre>
@@ -186,7 +207,12 @@ function Block({
       };
       return (
         <Tag className={sizes[Tag]}>
-          <InlineContent text={block.content} highlightTerms={highlightTerms} />
+          <InlineContent
+            text={block.content}
+            highlightTerms={highlightTerms}
+            onOpenBoardViewer={onOpenBoardViewer}
+            boardViewerContext={boardViewerContext}
+          />
           {caret}
         </Tag>
       );
@@ -209,7 +235,12 @@ function Block({
         >
           {block.items.map((item, i) => (
             <li key={i}>
-              <InlineContent text={item} highlightTerms={highlightTerms} />
+              <InlineContent
+                text={item}
+                highlightTerms={highlightTerms}
+                onOpenBoardViewer={onOpenBoardViewer}
+                boardViewerContext={boardViewerContext}
+              />
               {i === last ? caret : null}
             </li>
           ))}
@@ -220,7 +251,12 @@ function Block({
     case "paragraph":
       return (
         <p>
-          <InlineContent text={block.content} highlightTerms={highlightTerms} />
+          <InlineContent
+            text={block.content}
+            highlightTerms={highlightTerms}
+            onOpenBoardViewer={onOpenBoardViewer}
+            boardViewerContext={boardViewerContext}
+          />
           {caret}
         </p>
       );
@@ -285,9 +321,13 @@ function parseInline(text: string): InlineNode[] {
 function InlineContent({
   text,
   highlightTerms,
+  onOpenBoardViewer,
+  boardViewerContext,
 }: {
   text: string;
   highlightTerms?: string[];
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const nodes = useMemo(() => parseInline(text), [text]);
 
@@ -297,31 +337,63 @@ function InlineContent({
         switch (node.type) {
           case "text":
             return (
-              <HighlightedText
+              <KicadPcbAnnotatedText
                 key={i}
                 text={node.content}
-                terms={highlightTerms}
+                highlightTerms={highlightTerms}
+                onOpenBoardViewer={onOpenBoardViewer}
+                boardViewerContext={boardViewerContext}
               />
             );
-          case "code":
+          case "code": {
+            const standalonePath = extractStandaloneKicadPcbPath(node.content);
+            if (standalonePath) {
+              return (
+                <span key={i} className="inline-flex items-center gap-1 align-baseline">
+                  <code className="bg-secondary/60 px-1.5 py-0.5 text-xs font-mono text-primary/90">
+                    {node.content}
+                  </code>
+                  <BoardViewerIconButton
+                    filePath={standalonePath}
+                    onOpen={onOpenBoardViewer}
+                    targetOptions={boardViewerContext}
+                  />
+                </span>
+              );
+            }
             return (
               <code
                 key={i}
                 className="bg-secondary/60 px-1.5 py-0.5 text-xs font-mono text-primary/90"
               >
-                {node.content}
+                <KicadPcbAnnotatedText
+                  text={node.content}
+                  onOpenBoardViewer={onOpenBoardViewer}
+                  boardViewerContext={boardViewerContext}
+                />
               </code>
             );
+          }
           case "bold":
             return (
               <strong key={i} className="font-semibold">
-                <HighlightedText text={node.content} terms={highlightTerms} />
+                <KicadPcbAnnotatedText
+                  text={node.content}
+                  highlightTerms={highlightTerms}
+                  onOpenBoardViewer={onOpenBoardViewer}
+                  boardViewerContext={boardViewerContext}
+                />
               </strong>
             );
           case "italic":
             return (
               <em key={i}>
-                <HighlightedText text={node.content} terms={highlightTerms} />
+                <KicadPcbAnnotatedText
+                  text={node.content}
+                  highlightTerms={highlightTerms}
+                  onOpenBoardViewer={onOpenBoardViewer}
+                  boardViewerContext={boardViewerContext}
+                />
               </em>
             );
           case "link": {
@@ -329,25 +401,56 @@ function InlineContent({
             // (javascript:, data:, vbscript:) are dropped to plain text so a
             // crafted link in agent/message content can't execute on click.
             const href = node.href.trim();
+            const pcbHrefPath = isKicadPcbPath(href)
+              ? decodeFileUriToPath(href)
+              : extractStandaloneKicadPcbPath(node.text);
+
             if (!/^(https?:|mailto:)/i.test(href)) {
+              if (pcbHrefPath) {
+                return (
+                  <Fragment key={i}>
+                    <HighlightedText
+                      text={node.text}
+                      terms={highlightTerms}
+                    />
+                    <BoardViewerIconButton
+                      className="ml-1"
+                      filePath={pcbHrefPath}
+                      onOpen={onOpenBoardViewer}
+                      targetOptions={boardViewerContext}
+                    />
+                  </Fragment>
+                );
+              }
               return (
-                <HighlightedText
+                <KicadPcbAnnotatedText
                   key={i}
                   text={node.text}
-                  terms={highlightTerms}
+                  highlightTerms={highlightTerms}
+                  onOpenBoardViewer={onOpenBoardViewer}
+                  boardViewerContext={boardViewerContext}
                 />
               );
             }
             return (
-              <a
-                key={i}
-                href={href}
-                target="_blank"
-                rel="noreferrer"
-                className="text-primary underline underline-offset-2 decoration-primary/30 hover:decoration-primary/60 transition-colors"
-              >
-                {node.text}
-              </a>
+              <Fragment key={i}>
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-primary underline underline-offset-2 decoration-primary/30 hover:decoration-primary/60 transition-colors"
+                >
+                  {node.text}
+                </a>
+                {pcbHrefPath && (
+                  <BoardViewerIconButton
+                    className="ml-1"
+                    filePath={pcbHrefPath}
+                    onOpen={onOpenBoardViewer}
+                    targetOptions={boardViewerContext}
+                  />
+                )}
+              </Fragment>
             );
           }
           case "br":
@@ -355,6 +458,33 @@ function InlineContent({
         }
       })}
     </>
+  );
+}
+
+/**
+ * Renders plain text/code with optional search-term highlights and an inline
+ * Board Viewer icon button immediately beside every `.kicad_pcb` path.
+ */
+export function KicadPcbAnnotatedText({
+  text,
+  highlightTerms,
+  onOpenBoardViewer,
+  boardViewerContext,
+}: {
+  text: string;
+  highlightTerms?: string[];
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
+}) {
+  return (
+    <KicadPcbText
+      text={text}
+      onOpenBoardViewer={onOpenBoardViewer}
+      boardViewerContext={boardViewerContext}
+      renderSegment={(segment) => (
+        <HighlightedText text={segment} terms={highlightTerms} />
+      )}
+    />
   );
 }
 

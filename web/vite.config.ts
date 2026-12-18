@@ -55,7 +55,7 @@ function hermesDevToken(): Plugin {
         if (!match) {
           console.warn(
             `[agent-eda] Could not find session token in ${BACKEND} — ` +
-              `is \`eda dashboard\` running? /api calls will 401.`,
+            `is \`eda dashboard\` running? /api calls will 401.`,
           );
           return;
         }
@@ -76,8 +76,8 @@ function hermesDevToken(): Plugin {
       } catch (err) {
         console.warn(
           `[agent-eda] Dashboard at ${BACKEND} unreachable — ` +
-            `start it with \`eda dashboard\` or set AGENT_EDA_DASHBOARD_URL. ` +
-            `(${(err as Error).message})`,
+          `start it with \`eda dashboard\` or set AGENT_EDA_DASHBOARD_URL. ` +
+          `(${(err as Error).message})`,
         );
       }
     },
@@ -172,6 +172,9 @@ export default defineConfig({
     },
   },
   server: {
+    fs: {
+      allow: ["..", "C:/Users/Admin/Downloads"]
+    },
     // Everything the dev page loads is same-origin. Vite's default CORS
     // grants every localhost port, which would let another local page read
     // the session token hermesDevToken() injects into index.html.
