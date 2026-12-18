@@ -137,6 +137,17 @@ if ($pathEntries -notcontains $binDir) {
 }
 
 # ---------------------------------------------------------------------------
+# Update channel - follow main commits
+# ---------------------------------------------------------------------------
+# A source install defaults to the release-pinned stable channel, so
+# `eda update` would hold at this checkout's commit until the next
+# published release. Record main instead (unless an explicit choice
+# already exists); failure never blocks setup - the helper prints the
+# manual fallback.
+Write-Host 'Selecting update channel...' -ForegroundColor Cyan
+& $bootPy.Trim() (Join-Path $repo 'tools/setup_update_channel.py')
+
+# ---------------------------------------------------------------------------
 # Environment file
 # ---------------------------------------------------------------------------
 $envFile = Join-Path $repo '.env'
@@ -178,6 +189,7 @@ Write-Host '  3. Start chatting:'
 Write-Host '     eda'
 Write-Host ''
 Write-Host 'Other commands:'
+Write-Host '  eda update         # Update to the latest main commit'
 Write-Host '  eda pm install     # Re-run the tool + dependency install'
 Write-Host '  eda status         # Check configuration'
 Write-Host '  eda doctor         # Diagnose issues'

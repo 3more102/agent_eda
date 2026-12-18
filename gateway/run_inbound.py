@@ -1011,6 +1011,14 @@ class GatewayInboundMixin(
                 if task else t("gateway.plan.ack_conversation"))
         return await self._hm_rewrite_turn_to_prompt(event, source, "plan", _ack, lambda: build_plan_prompt(task))
 
+    async def _hm_cmd_showcase(self, event, source, _quick_key):
+        from agent.showcase_prompt import build_showcase_prompt
+
+        custom = event.get_command_args().strip()
+        _ack = (f"Starting /showcase video ({custom[:80] + ('…' if len(custom) > 80 else '')})..."
+                if custom else "Starting /showcase walkthrough video...")
+        return await self._hm_rewrite_turn_to_prompt(event, source, "showcase", _ack, lambda: build_showcase_prompt(custom))
+
     async def _hm_cmd_init(self, event, source, _quick_key):
         # /init builds the prompt first: the ack wording depends on whether AGENTS.md exists.
         from hermes_cli.init_command import build_init_prompt_for_cwd
@@ -1083,7 +1091,7 @@ class GatewayInboundMixin(
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites, one-shot MoA), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "start", "egress", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa",
+        "new", "start", "egress", "learn", "plan", "init", "blueprint", "showcase", "undo", "queue", "steer", "moa",
     })
 
     async def _hm_dispatch_canonical_command(

@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFERRED = ('intent-understanding', 'block-expansion', 'hardware-specialists',
              'component-validation', 'datasheet-to-component', 'kicad-library-finder',
              'kicad-library-generator', 'kicad-schematic-generation', 'circuit-simulation',
-             'model-acquisition', 'pcb-workflow', 'firmware-emulator-workflow')
+             'model-acquisition', 'pcb-workflow', 'firmware-emulator-workflow',
+             'pcb-video-presentation')
 GUIDANCE = '''## BoltzPCB workflow integration
 
 For circuit-design deliverables, follow the auto-loaded `eda-design-workflow`
@@ -90,9 +91,10 @@ def install():
     skills['auto_load'] = list(dict.fromkeys([*skills.get('auto_load', []), 'eda-design-workflow']))
     skills['disabled'] = [n for n in skills.get('disabled', []) if n != 'eda-design-workflow']
     plugins = cfg.setdefault('plugins', {})
-    if ('firmware_workflow' not in plugins.setdefault('disabled', [])
-            and 'firmware_workflow' not in plugins.setdefault('enabled', [])):
-        plugins['enabled'].append('firmware_workflow')
+    for auto_plugin in ('firmware_workflow', 'eda_video'):
+        if (auto_plugin not in plugins.setdefault('disabled', [])
+                and auto_plugin not in plugins.setdefault('enabled', [])):
+            plugins['enabled'].append(auto_plugin)
     plugins['enabled'] = [n for n in plugins.get('enabled', []) if n != 'eda_workflow']
     if 'eda_workflow' not in plugins.setdefault('disabled', []):
         plugins['disabled'].append('eda_workflow')

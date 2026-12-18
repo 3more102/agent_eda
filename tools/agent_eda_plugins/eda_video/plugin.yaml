@@ -1,0 +1,8 @@
+name: eda_video
+version: 0.1.0
+description: "Programmatic 16:9 1080p code-to-video generator for KiCad schematics, simulation plots, PCB placement, trace routing, and studio 3D visualization."
+author: BoltzPCB
+kind: standalone
+python_runtime: external
+provides_tools:
+  - eda_video_tool

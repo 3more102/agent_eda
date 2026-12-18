@@ -1158,6 +1158,15 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         user_request = _command_arg(cmd)
         self._queue_prompt_turn(build_learn_prompt(user_request), "/learn", _t("learn.from_description" if user_request else "learn.from_conversation"))
 
+    def _handle_showcase_command(self, cmd: str):
+        """Handle /showcase (aliases /video, /reel) — interactively configure scope & duration
+        and render a 16:9 1080p code-to-video walkthrough of this design session."""
+        from agent.showcase_prompt import build_showcase_prompt
+        custom = _command_arg(cmd)
+        ack = (f"Starting /showcase video ({_ellipsize(custom, 80)})..."
+               if custom else "Starting /showcase walkthrough video...")
+        self._queue_prompt_turn(build_showcase_prompt(custom), "/showcase", ack)
+
     def _handle_plan_command(self, cmd: str):
         """Handle /plan — write a markdown implementation plan, no execution. The live agent
         inspects the workspace read-only and saves the plan under ``.hermes/plans/``."""
