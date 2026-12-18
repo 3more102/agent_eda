@@ -101,23 +101,25 @@ def bake_bytecode(root: Path, python: Path) -> dict:
     """Compile every payload module with the staged interpreter and seal the
     caches owner-writable. ``root`` is the payload root; ``python`` MUST be the
     payload's own staged interpreter binary."""
-    root = Path(root).resolve()
-    staged = Path(python).absolute()
-    python = staged.resolve()
-    if not python.is_file():
-        raise FileNotFoundError(f"staged interpreter is missing: {python}")
-    roots = _import_roots(root, staged)
+    from pm.filesystem import long_root, native
+
+    long_out = long_root(Path(root).resolve())
+    staged = long_root(Path(python).absolute())
+    python_bin = staged.resolve()
+    if not python_bin.is_file():
+        raise FileNotFoundError(f"staged interpreter is missing: {native(python_bin)}")
+    roots = _import_roots(long_out, staged)
     total = 0
     for source_root in roots:
         # -f: compileall keeps a timestamp pyc whose mtime still matches (uv's, the build's
         # own imports'), and those ship stale once packaging moves the sources' mtimes.
         subprocess.run(
-            [str(python), "-I", "-m", "compileall", "-q", "-f",
+            [native(python_bin), "-I", "-m", "compileall", "-q", "-f",
              "--invalidation-mode", "unchecked-hash", str(source_root)],
             check=True, timeout=30 * 60, stdin=subprocess.DEVNULL)
         missing, _unparseable = _uncovered(source_root)
         if missing:
-            sample = ", ".join(str(m.relative_to(root)) for m in missing[:5])
+            sample = ", ".join(str(m.relative_to(long_out)) for m in missing[:5])
             raise ValueError(f"{len(missing)} payload modules have no bytecode pyc "
                              f"({sample}…): a fresh install would cold-compile them "
                              "every launch")
@@ -135,5 +137,5 @@ def bake_bytecode(root: Path, python: Path) -> dict:
             for pyc in cache.iterdir():
                 if pyc.is_file():
                     pyc.chmod(0o644)
-    (root / MARKER).write_text("unchecked-hash\n", encoding="utf-8")
-    return {"modules": total, "marker": str(root / MARKER)}
+    (long_out / MARKER).write_text("unchecked-hash\n", encoding="utf-8")
+    return {"modules": total, "marker": str(Path(root).resolve() / MARKER)}

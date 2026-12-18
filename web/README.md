@@ -27,6 +27,36 @@ Open the **Vite URL** printed in the terminal (usually `http://localhost:5173`).
 
 The Vite dev server proxies `/api` requests to `http://127.0.0.1:9119` (the FastAPI backend).
 
+### Desktop development
+
+Start the dashboard backend in one terminal:
+
+```powershell
+eda dashboard --no-open
+```
+
+Then start the dashboard in its Electron development window from the repository root:
+
+```powershell
+pnpm --dir web run dev:desktop
+```
+
+This starts Vite with hot reload and opens the `web/` dashboard in Electron. The Electron window
+uses the local Vite origin; its renderer has no Node.js integration or preload bridge.
+
+### Production Windows desktop build
+
+From an activated Agent-EDA PowerShell session, run this from the repository root:
+
+```powershell
+pnpm --dir web run dist:win
+```
+
+The build produces a Windows installer in `apps/eda-desktop/dist/`. It includes the
+dashboard and a bundled local Python backend; the installed app starts the backend
+on a loopback port and stops it when the app exits. Users still need to configure
+their model/API credentials in Agent-EDA before making provider-backed requests.
+
 ## Build
 
 ```bash

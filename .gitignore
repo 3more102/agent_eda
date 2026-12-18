@@ -342,3 +342,15 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# Electron build output
+apps/eda-desktop/build/
+apps/eda-desktop/dist/
+apps/eda-desktop/out/
+apps/eda-desktop/release/
+
+# Dependencies
+apps/eda-desktop/node_modules/
+
+# Electron generated files
+apps/eda-desktop/electron/

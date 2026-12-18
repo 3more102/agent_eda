@@ -6,9 +6,11 @@ import {
   useState,
   type DragEvent as ReactDragEvent,
 } from "react";
+import { useNavigate } from "react-router";
 import {
   ArrowUp,
   Download,
+  Eye,
   FileIcon,
   Folder,
   FolderOpen,
@@ -37,7 +39,9 @@ import { Toast } from "@nous-research/ui/ui/components/toast";
 import { useToast } from "@nous-research/ui/hooks/use-toast";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { usePageHeader } from "@/contexts/usePageHeader";
+import { useProfileScope } from "@/contexts/useProfileScope";
 import { api } from "@/lib/api";
+import { buildBoardViewerTarget, isKicadPcbPath } from "@/lib/kicad-pcb";
 import type { ManagedFileEntry, ManagedFilesResponse } from "@/lib/api";
 import { PluginSlot } from "@/plugins";
 import { errorMessage } from "@/lib/api-error";
@@ -83,6 +87,8 @@ function transferHasFiles(event: ReactDragEvent<HTMLElement>): boolean {
 export default function FilesPage() {
   const { toast, showToast } = useToast();
   const { setAfterTitle, setEnd } = usePageHeader();
+  const { profile } = useProfileScope();
+  const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const [currentPath, setCurrentPath] = useState<string | undefined>(undefined);
@@ -259,6 +265,14 @@ export default function FilesPage() {
     }
   };
 
+  const openInBoardViewer = (entry: ManagedFileEntry) => {
+    if (entry.is_directory || entry.broken_link) return;
+    const target = buildBoardViewerTarget(entry.path, {
+      profile: profile || undefined,
+    });
+    navigate(target.url, { state: target.state });
+  };
+
   const confirmDelete = async () => {
     if (!pendingDelete) return;
     setDeleting(true);
@@ -407,7 +421,7 @@ export default function FilesPage() {
             </div>
           </div>
 
-          <div className="grid min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_5.5rem] items-center gap-3 border-b border-border px-4 py-2 text-xs font-semibold uppercase tracking-[0.08em] text-text-tertiary">
+          <div className="grid min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_7.5rem] items-center gap-3 border-b border-border px-4 py-2 text-xs font-semibold uppercase tracking-[0.08em] text-text-tertiary">
             <span>Name</span>
             <span>Size</span>
             <span>Modified</span>
@@ -418,7 +432,7 @@ export default function FilesPage() {
             <button
               type="button"
               onClick={() => setCurrentPath(listing.parent ?? undefined)}
-              className="grid w-full min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_5.5rem] items-center gap-3 border-b border-border/60 px-4 py-2 text-left text-sm transition hover:bg-background/40"
+              className="grid w-full min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_7.5rem] items-center gap-3 border-b border-border/60 px-4 py-2 text-left text-sm transition hover:bg-background/40"
             >
               <span className="flex min-w-0 items-center gap-2 font-mono text-text-secondary">
                 <ArrowUp className="h-4 w-4 shrink-0 text-text-tertiary" />
@@ -445,7 +459,7 @@ export default function FilesPage() {
             filteredEntries.map((entry) => (
               <div
                 key={entry.path}
-                className="grid min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_5.5rem] items-center gap-3 border-b border-border/60 px-4 py-2 text-sm last:border-b-0 hover:bg-background/35"
+                className="grid min-w-[42rem] grid-cols-[minmax(12rem,1fr)_7rem_10rem_7.5rem] items-center gap-3 border-b border-border/60 px-4 py-2 text-sm last:border-b-0 hover:bg-background/35"
               >
                 <button
                   type="button"
@@ -486,16 +500,32 @@ export default function FilesPage() {
                       <FolderOpen />
                     </Button>
                   ) : (
-                    <Button
-                      ghost
-                      size="icon"
-                      type="button"
-                      onClick={() => void downloadFile(entry)}
-                      disabled={entry.broken_link}
-                      aria-label={`Download ${entry.name}`}
-                    >
-                      <Download />
-                    </Button>
+                    <>
+                      {isKicadPcbPath(entry.name) && (
+                        <Button
+                          ghost
+                          size="icon"
+                          type="button"
+                          onClick={() => openInBoardViewer(entry)}
+                          disabled={entry.broken_link}
+                          title={`Open ${entry.name} in Board Viewer`}
+                          aria-label={`Open ${entry.name} in Board Viewer`}
+                          className="text-emerald-600 hover:text-emerald-500 dark:text-emerald-400 dark:hover:text-emerald-300"
+                        >
+                          <Eye />
+                        </Button>
+                      )}
+                      <Button
+                        ghost
+                        size="icon"
+                        type="button"
+                        onClick={() => void downloadFile(entry)}
+                        disabled={entry.broken_link}
+                        aria-label={`Download ${entry.name}`}
+                      >
+                        <Download />
+                      </Button>
+                    </>
                   )}
                   <Button
                     ghost

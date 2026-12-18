@@ -27,7 +27,9 @@ DEAD_TREES = (("docx", "templates", "default-docx-template"),)
 def drop_msix_reserved_names(root: Path) -> list[Path]:
     """Remove the dead trees holding reserved names and return them (relative
     to ``root``); raise naming every other reserved-name file."""
-    root = Path(root)
+    from pm.filesystem import long_root
+
+    root = long_root(Path(root))
     removed: list[Path] = []
     offending: list[str] = []
     for directory, dirnames, filenames in os.walk(root):

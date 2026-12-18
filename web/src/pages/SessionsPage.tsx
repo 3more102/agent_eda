@@ -47,7 +47,9 @@ import type {
   StatusResponse,
 } from "@/lib/api";
 import { timeAgo } from "@/lib/utils";
+import { KicadPcbText } from "@/components/BoardViewerIconButton";
 import { Markdown } from "@/components/Markdown";
+import type { BoardViewerTargetOptions } from "@/lib/kicad-pcb";
 import {
   AUTOMATION_SESSION_SOURCES,
   NO_MATCHING_SESSION_SOURCE,
@@ -120,8 +122,10 @@ function SnippetHighlight({ snippet }: { snippet: string }) {
 
 function ToolCallBlock({
   toolCall,
+  boardViewerContext,
 }: {
   toolCall: { id: string; function: { name: string; arguments: string } };
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const [open, setOpen] = useState(false);
   const { t } = useI18n();
@@ -153,7 +157,7 @@ function ToolCallBlock({
       </ListItem>
       {open && (
         <pre className="border-t border-warning/20 px-3 py-2 text-xs text-warning/80 overflow-x-auto whitespace-pre-wrap font-mono">
-          {args}
+          <KicadPcbText text={args} boardViewerContext={boardViewerContext} />
         </pre>
       )}
     </div>
@@ -217,9 +221,11 @@ function splitCompactionContent(content: string): CompactionSplit | null {
 function MessageBubble({
   msg,
   highlight,
+  boardViewerContext,
 }: {
   msg: SessionMessage;
   highlight?: string;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const { t } = useI18n();
 
@@ -275,6 +281,7 @@ function MessageBubble({
         <MessageBubble
           msg={{ ...msg, content: compactionSplit.summary }}
           highlight={highlight}
+          boardViewerContext={boardViewerContext}
         />
         <MessageBubble
           msg={{
@@ -287,6 +294,7 @@ function MessageBubble({
             // content because it no longer starts with the prefix.
           }}
           highlight={highlight}
+          boardViewerContext={boardViewerContext}
         />
       </>
     );
@@ -341,14 +349,23 @@ function MessageBubble({
           <StructuredReasoning
             content={msg.content}
             highlightTerms={highlightTerms}
+            boardViewerContext={boardViewerContext}
           />
         ) : (
-          <Markdown content={msg.content} highlightTerms={highlightTerms} />
+          <Markdown
+            content={msg.content}
+            highlightTerms={highlightTerms}
+            boardViewerContext={boardViewerContext}
+          />
         ))}
       {msg.tool_calls && msg.tool_calls.length > 0 && (
         <div className="mt-1">
           {msg.tool_calls.map((tc) => (
-            <ToolCallBlock key={tc.id} toolCall={tc} />
+            <ToolCallBlock
+              key={tc.id}
+              toolCall={tc}
+              boardViewerContext={boardViewerContext}
+            />
           ))}
         </div>
       )}
@@ -360,9 +377,11 @@ function MessageBubble({
 function MessageList({
   messages,
   highlight,
+  boardViewerContext,
 }: {
   messages: SessionMessage[];
   highlight?: string;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -384,7 +403,12 @@ function MessageList({
       className="flex flex-col gap-3 max-h-[600px] overflow-y-auto pr-2"
     >
       {messages.map((msg, i) => (
-        <MessageBubble key={i} msg={msg} highlight={highlight} />
+        <MessageBubble
+          key={i}
+          msg={msg}
+          highlight={highlight}
+          boardViewerContext={boardViewerContext}
+        />
       ))}
     </div>
   );
@@ -680,7 +704,14 @@ function SessionRow({
             </p>
           )}
           {messages && messages.length > 0 && (
-            <MessageList messages={messages} highlight={searchQuery} />
+            <MessageList
+              messages={messages}
+              highlight={searchQuery}
+              boardViewerContext={{
+                profile: session.profile,
+                sessionId: session.id,
+              }}
+            />
           )}
         </div>
       )}

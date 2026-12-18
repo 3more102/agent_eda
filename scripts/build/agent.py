@@ -14,18 +14,22 @@ from scripts.build.launchers import write_launchers
 
 
 def _copy(source: Path, destination: Path, *, replace: bool = False) -> None:
+    from pm.filesystem import long_root, remove_tree
+
     if source.resolve() == destination.resolve():
         return
     if destination.resolve().is_relative_to(source.resolve()) or source.resolve().is_relative_to(destination.resolve()):
         raise ValueError(f"output must not be inside copied input: {source}")
-    if replace and destination.exists():
-        shutil.rmtree(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_dir():
-        shutil.copytree(source, destination, symlinks=True, dirs_exist_ok=True,
+    src_long = long_root(source)
+    dst_long = long_root(destination)
+    if replace and dst_long.exists():
+        remove_tree(dst_long)
+    dst_long.parent.mkdir(parents=True, exist_ok=True)
+    if src_long.is_dir():
+        shutil.copytree(src_long, dst_long, symlinks=True, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__", ".git"))
     else:
-        shutil.copy2(source, destination)
+        shutil.copy2(src_long, dst_long)
 
 
 def plant_surfaces(repo: Path, frontends: dict[str, Path]) -> None:

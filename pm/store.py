@@ -348,14 +348,16 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
     in a bundle build; first boot of a shipped app), so they are runtime
     state, not package bytes — the digest is over what pm published."""
     import hashlib
+    from pm.filesystem import long_root
 
+    walk_root = long_root(root)
     files: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(walk_root):
         descend = []
         for name in sorted(dirnames):
             path = Path(dirpath) / name
             if path.is_symlink() or is_junction(path):
-                files.append((path.relative_to(root).as_posix(), path))
+                files.append((path.relative_to(walk_root).as_posix(), path))
             elif name != "__pycache__":
                 descend.append(name)
         dirnames[:] = descend
@@ -363,7 +365,7 @@ def _tree_digest(root: Path, *, skip_metadata: bool) -> str:
             path = Path(dirpath) / fname
             if skip_metadata and _is_os_metadata(path):
                 continue
-            files.append((path.relative_to(root).as_posix(), path))
+            files.append((path.relative_to(walk_root).as_posix(), path))
     files.sort(key=lambda item: item[0])
 
     digest = hashlib.sha256()
