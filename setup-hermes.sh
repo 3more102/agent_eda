@@ -278,6 +278,18 @@ if [ "$os" != win32 ]; then
 fi
 
 # ============================================================================
+# Update channel — follow main commits
+# ============================================================================
+
+echo -e "${CYAN}→${NC} Selecting update channel..."
+# A source install defaults to the release-pinned stable channel, so
+# `eda update` would hold at this checkout's commit until the next
+# published release. Record main instead (unless an explicit choice
+# already exists); failure never blocks setup — the helper prints the
+# manual fallback.
+"$boot_py" "$SCRIPT_DIR/tools/setup_update_channel.py"
+
+# ============================================================================
 # Seed bundled skills into ~/.agent_eda/skills/
 # ============================================================================
 
@@ -315,6 +327,7 @@ echo "  3. Start chatting:"
 echo "     eda"
 echo ""
 echo "Other commands:"
+echo "  eda update         # Update to the latest main commit"
 echo "  eda pm install     # Re-run the tool + dependency install"
 echo "  eda status         # Check configuration"
 echo "  eda doctor         # Diagnose issues"

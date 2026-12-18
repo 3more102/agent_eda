@@ -145,6 +145,13 @@ git status
 eda update
 ```
 
+Setup records this install's update channel as **main**, so `eda update`
+fetches and applies the latest commit on `main` — no release wait, no manual
+`git pull`. To follow published releases instead, switch channels with
+`eda update --set-channel stable` (and back with `--set-channel main`); the
+choice is stored per install in the profile's `config.yaml` and setup never
+overrides it.
+
 The updater preserves `.agent_eda` profile data and rebuilds generated assets
 when the checkout changes. If the checkout came from an older pinned-release
 layout and cannot fast-forward to the current Agent-EDA history, make a fresh clone
