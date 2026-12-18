@@ -10,6 +10,7 @@ from hermes_constants import get_hermes_home
 SOURCE_ROOT = Path(__file__).resolve().parent / "agent_eda_plugins"
 PLUGIN_NAMES = (
     "eda_component_workflows",
+    "eda_video",
     "firmware_workflow",
     "kicad_generation",
     "pcb-workflow",
@@ -20,6 +21,7 @@ PLUGIN_NAMES = (
 )
 PLUGIN_FILES = {
     "eda_component_workflows": ("__init__.py", "plugin.yaml", "tools.py"),
+    "eda_video": ("__init__.py", "plugin.yaml", "tools.py"),
     "firmware_workflow": ("__init__.py", "plugin.yaml", "tools.py"),
     "kicad_generation": ("__init__.py", "plugin.yaml", "tools.py", "runtime.py"),
     "pcb-workflow": ("__init__.py", "plugin.yaml", "agent_eda_bridge.py"),

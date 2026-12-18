@@ -46,6 +46,7 @@ for directly calling another tool.
 | Simulation and models | `circuit-simulation`, `model-acquisition` | Simulator and model-acquisition tools |
 | Firmware and virtual board | `firmware-emulator-workflow` | `firmware_tool` for parsing, validation, compilation, emulation and checks |
 | Placement and routing | `pcb-workflow`, relevant `hardware-specialists` | `pcb_workflow` stage calls |
+| Design walkthrough video & 3D showcase | `pcb-video-presentation` | `eda_video_tool` for extraction, captions/narration, keyframes, and 1080p MP4 rendering |
 
 ## Suggested engineering checks
 
