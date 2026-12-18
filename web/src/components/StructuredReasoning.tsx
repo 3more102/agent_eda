@@ -1,5 +1,7 @@
 import { useMemo } from "react";
+import { KicadPcbText } from "@/components/BoardViewerIconButton";
 import { Markdown } from "@/components/Markdown";
+import type { BoardViewerTargetOptions } from "@/lib/kicad-pcb";
 import {
   parseReasoningMarkup,
   type ReasoningMarkupSegment,
@@ -8,9 +10,13 @@ import {
 export function StructuredReasoning({
   content,
   highlightTerms,
+  onOpenBoardViewer,
+  boardViewerContext,
 }: {
   content: string;
   highlightTerms?: string[];
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   const segments = useMemo(() => parseReasoningMarkup(content), [content]);
 
@@ -21,6 +27,8 @@ export function StructuredReasoning({
           key={index}
           segment={segment}
           highlightTerms={highlightTerms}
+          onOpenBoardViewer={onOpenBoardViewer}
+          boardViewerContext={boardViewerContext}
         />
       ))}
     </div>
@@ -30,15 +38,21 @@ export function StructuredReasoning({
 function ReasoningSegment({
   segment,
   highlightTerms,
+  onOpenBoardViewer,
+  boardViewerContext,
 }: {
   segment: ReasoningMarkupSegment;
   highlightTerms?: string[];
+  onOpenBoardViewer?: (filePath: string) => void;
+  boardViewerContext?: BoardViewerTargetOptions;
 }) {
   if (segment.type === "prose") {
     return (
       <Markdown
         content={segment.content.trim()}
         highlightTerms={highlightTerms}
+        onOpenBoardViewer={onOpenBoardViewer}
+        boardViewerContext={boardViewerContext}
       />
     );
   }
@@ -51,7 +65,13 @@ function ReasoningSegment({
         {label}
       </div>
       <pre className="px-3 py-2.5 text-xs font-mono leading-relaxed overflow-x-auto whitespace-pre-wrap text-foreground">
-        <code>{segment.content}</code>
+        <code>
+          <KicadPcbText
+            text={segment.content}
+            onOpenBoardViewer={onOpenBoardViewer}
+            boardViewerContext={boardViewerContext}
+          />
+        </code>
       </pre>
     </div>
   );

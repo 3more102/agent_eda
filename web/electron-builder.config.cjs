@@ -1,11 +1,13 @@
 "use strict";
 
 const pkg = require("./package.json");
+const rawElectronVersion = pkg.devDependencies?.electron ?? pkg.dependencies?.electron ?? "";
+const electronVersion = rawElectronVersion.replace(/^[~^]/, "");
 
 module.exports = {
   appId: "com.agenteda.desktop",
   productName: "Agent EDA",
-  electronVersion: pkg.devDependencies.electron,
+  electronVersion,
   directories: {
     output: "../apps/eda-desktop/dist",
   },
@@ -18,12 +20,14 @@ module.exports = {
     {
       from: "../apps/eda-desktop/build/agent-payload",
       to: "agent-payload",
+      filter: ["**/*", "!.build-*", "!.build-*/**"],
     },
   ],
   asar: true,
+  compression: "normal",
   artifactName: "Agent-EDA-${version}-${arch}.${ext}",
   win: {
-    icon: "public/favicon.ico",
+    icon: "electron/icon.ico",
     target: ["nsis"],
   },
   nsis: {
@@ -31,5 +35,6 @@ module.exports = {
     allowToChangeInstallationDirectory: true,
     createDesktopShortcut: true,
     shortcutName: "Agent EDA",
+    differentialPackage: false,
   },
 };

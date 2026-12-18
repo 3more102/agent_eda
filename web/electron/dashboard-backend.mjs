@@ -77,6 +77,7 @@ export function startBundledDashboard({
   timeoutMs = STARTUP_TIMEOUT_MS,
 }) {
   const runtime = readBundledRuntime(resourcesPath);
+  const webDistPath = path.join(runtime.repoPath, "hermes_cli", "web_dist");
   const child = spawnProcess(
     runtime.pythonPath,
     [
@@ -88,12 +89,18 @@ export function startBundledDashboard({
       "--port",
       "0",
       "--no-open",
+      "--isolated",
+      "--skip-build",
     ],
     {
       cwd: userDataPath,
       env: {
         ...environment,
         HERMES_RUNTIME_DIR: runtime.toolsPath,
+        HERMES_PYTHON_SRC_ROOT: runtime.repoPath,
+        HERMES_WEB_DIST: webDistPath,
+        PYTHONPYCACHEPREFIX:
+          environment.PYTHONPYCACHEPREFIX || path.join(userDataPath, "pycache"),
         PYTHONHOME: "",
         PYTHONPATH: [runtime.repoPath, runtime.sitePackagesPath].join(path.delimiter),
         PYTHONUTF8: "1",

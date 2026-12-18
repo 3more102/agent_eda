@@ -53,7 +53,6 @@ import {
   Users,
   Webhook,
   Wrench,
-  X,
   Zap,
 } from "lucide-react";
 import { Button } from "@nous-research/ui/ui/components/button";
@@ -87,6 +86,7 @@ const SessionsPage = lazy(() => import("@/pages/SessionsPage"));
 const LogsPage = lazy(() => import("@/pages/LogsPage"));
 const AnalyticsPage = lazy(() => import("@/pages/AnalyticsPage"));
 const ModelsPage = lazy(() => import("@/pages/ModelsPage"));
+const BoardViewerPage = lazy(() => import("@/pages/BoardViewer"));
 const CronPage = lazy(() => import("@/pages/CronPage"));
 const ProfilesPage = lazy(() => import("@/pages/ProfilesPage"));
 const ProfileBuilderPage = lazy(() => import("@/pages/ProfileBuilderPage"));
@@ -159,6 +159,7 @@ const BUILTIN_ROUTES_CORE: Record<string, ComponentType> = {
   "/files": FilesPage,
   "/analytics": AnalyticsPage,
   "/models": ModelsPage,
+  "/board-viewer": BoardViewerPage,
   "/logs": LogsPage,
   "/cron": CronPage,
   "/skills": SkillsPage,
@@ -196,6 +197,12 @@ const BUILTIN_NAV_REST: NavItem[] = [
     labelKey: "analytics",
     label: "Analytics",
     icon: BarChart3,
+  },
+  {
+    path:'/board-viewer',
+    labelKey: "boardViewer",
+    label: "Board Viewer",
+    icon: Globe,
   },
   {
     path: "/models",
@@ -629,16 +636,6 @@ export default function App() {
                   Agent EDA
                 </Typography>
               </div>
-
-              <Button
-                ghost
-                size="icon"
-                onClick={closeMobile}
-                aria-label={t.app.closeNavigation}
-                className="rounded-xl text-text-secondary hover:bg-muted hover:text-foreground"
-              >
-                <X />
-              </Button>
 
               <Button
                 ghost

@@ -83,9 +83,14 @@ def stage_uv_cache(source: Path, destination: Path) -> None:
     stored every unpacked wheel a second time and gave the seeded machine
     cache directories where uv renames its own links (#141891).
     """
+    from pm.filesystem import long_root
+
+    source_root = long_root(source)
+    dest_root = long_root(destination)
+
     def ignore(directory: str, names: list[str]) -> set[str]:
         path = Path(directory)
-        parts = path.relative_to(source).parts
+        parts = path.relative_to(source_root).parts
         if not parts or not parts[0].startswith("sdists-v"):
             return set()
         # Source trees live under a revision selected by a sibling pointer.
@@ -95,7 +100,7 @@ def stage_uv_cache(source: Path, destination: Path) -> None:
             return {"src"}
         return set()
 
-    shutil.copytree(source, destination, ignore=ignore, symlinks=True)
+    shutil.copytree(source_root, dest_root, ignore=ignore, symlinks=True)
 
 
 def link_cache_to_venv(cache: Path, site_packages: Path) -> int:
@@ -305,9 +310,11 @@ def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
     # stage_uv_cache). Any per-install venv rebuild —
     # plugin extras, feature changes — resolves entirely from the shipped
     # wheels with zero network access, on every profile of this install.
+    from pm.filesystem import long_root, remove_tree
+
     payload_cache = out / "uv-cache"
     if payload_cache.exists():
-        shutil.rmtree(payload_cache, ignore_errors=True)
+        remove_tree(long_root(payload_cache))
     src_cache = cache
     if src_cache.is_dir():
         print(f"  uv-cache: copying {src_cache} → payload...", flush=True)

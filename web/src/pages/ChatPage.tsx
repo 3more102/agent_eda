@@ -1,31 +1,19 @@
 /**
- * ChatPage — embeds `hermes --tui` inside the dashboard.
- *
- *   <div host> (dashboard chrome)                                         .
- *     └─ <div wrapper> (rounded, dark bg, padded — the "terminal window"  .
- *         look that gives the page a distinct visual identity)            .
- *         └─ @xterm/xterm Terminal (WebGL renderer, Unicode 11 widths)    .
- *              │ onData      keystrokes → WebSocket → PTY master          .
- *              │ onResize    terminal resize → `\x1b[RESIZE:cols;rows]`   .
- *              │ write(data) PTY output bytes → VT100 parser              .
- *              ▼                                                          .
- *     WebSocket /api/pty?token=<session>                                  .
- *          ▼                                                              .
- *     FastAPI pty_ws  (hermes_cli/web_server.py)                          .
- *          ▼                                                              .
- *     POSIX PTY → `node ui-tui/dist/entry.js` → tui_gateway + AIAgent     .
+ * ChatPage — embeds `hermes --tui` inside the dashboard with inline file path
+ * detection (Download button for all files + Eye button for `.kicad_pcb` files
+ * that opens `/board-viewer`).
  */
 
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IBuffer } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Typography } from "@nous-research/ui/ui/components/typography/index";
 import { cn } from "@/lib/utils";
-import { PanelRight, RotateCcw, X } from "lucide-react";
+import { Download, Eye, PanelRight, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate, useSearchParams } from "react-router";
@@ -120,9 +108,99 @@ import { useProfileScope } from "@/contexts/useProfileScope";
 import { errorMessage } from "@/lib/api-error";
 import { SGR_MOUSE_RE } from "@/lib/pty-mouse-report";
 
-// Per-tab keep-alive identity (`?attach=`): lives in pty-attach-token.ts so a
-// second tab — including a Chrome "Duplicate tab" — gets its own PTY instead of
-// taking over this one. See #115304.
+// ============================================================================
+// TERMINAL FILE PATH DETECTION HELPERS
+// ============================================================================
+
+interface DetectedPathMatch {
+  path: string;
+  start: number;
+  end: number;
+}
+
+interface InlinePathOverlay {
+  key: string;
+  path: string;
+  x: number;
+  y: number;
+}
+
+// Matches Windows paths (C:\...), Unix/home/relative paths (/..., ~/..., ./...),
+// multi-segment paths (dir/file.ext), or bare *.kicad_pcb filenames.
+const FILE_PATH_RE =
+  /(?:[A-Za-z]:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+|(?:~[\\/]|\.{1,2}[\\/]|\/)[^\s"'`<>|*?()[\]{}\u2500-\u257F]+|[A-Za-z0-9_.-]+(?:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+)+|[A-Za-z0-9_.-]+\.kicad_pcb)/g;
+
+const FILE_EXT_RE = /\.[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]{0,15}$/;
+const URL_BEFORE_RE = /(?:https?|wss?|ftp):\/\/[^\s"'`<>]*$/i;
+
+function isKicadPcbPath(filePath: string): boolean {
+  return filePath.trim().toLowerCase().endsWith(".kicad_pcb");
+}
+
+function getFileName(filePath: string): string {
+  const parts = filePath.split(/[\\/]/);
+  return parts[parts.length - 1] || filePath;
+}
+
+function extractFilePaths(text: string): DetectedPathMatch[] {
+  const results: DetectedPathMatch[] = [];
+  FILE_PATH_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = FILE_PATH_RE.exec(text)) !== null) {
+    const start = match.index;
+    const raw = match[0];
+
+    const before = text.slice(0, start);
+    if (URL_BEFORE_RE.test(before) || before.endsWith("://")) {
+      continue;
+    }
+    if (start > 0 && /[A-Za-z0-9_\\/]/.test(text[start - 1])) {
+      continue;
+    }
+
+    const cleaned = raw.replace(/[.,;:!?`'"\])}>]+$/, "");
+    if (!cleaned || !FILE_EXT_RE.test(cleaned)) {
+      continue;
+    }
+
+    results.push({
+      path: cleaned,
+      start,
+      end: start + cleaned.length,
+    });
+  }
+
+  return results;
+}
+
+function readLogicalLine(
+  buffer: IBuffer,
+  zeroBasedRow: number,
+  cols: number,
+): { text: string; startRow: number; endRow: number } | null {
+  if (zeroBasedRow < 0 || zeroBasedRow >= buffer.length) return null;
+
+  let startRow = zeroBasedRow;
+  while (startRow > 0 && buffer.getLine(startRow)?.isWrapped) {
+    startRow -= 1;
+  }
+
+  let endRow = zeroBasedRow;
+  while (endRow + 1 < buffer.length && buffer.getLine(endRow + 1)?.isWrapped) {
+    endRow += 1;
+  }
+
+  let text = "";
+  for (let r = startRow; r <= endRow; r++) {
+    const line = buffer.getLine(r);
+    if (!line) continue;
+    const raw = line.translateToString(r === endRow);
+    text += r === endRow ? raw : raw.padEnd(cols, " ").slice(0, cols);
+  }
+
+  return { text, startRow, endRow };
+}
 
 export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -135,35 +213,16 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     isActiveRef.current = isActive;
   }, [isActive]);
   const stickToBottomRef = useRef(true);
-  // Exposed to the main metrics-sync effect so it can refit the terminal
-  // the moment `isActive` flips back to true (display:none → display:flex
-  // collapses the host's box, so ResizeObserver never fires on return).
   const syncMetricsRef = useRef<(() => void) | null>(null);
-  // NS-434 follow-up: the keyboard-inset sync + reset closures from the main
-  // PTY effect, exposed to the visibility-gated listener effect below.
-  // ChatPage stays mounted (hidden) on every dashboard route, so the
-  // visualViewport listeners must only be attached while /chat is the active
-  // tab — otherwise the scroll pin fires when a soft keyboard opens on
-  // Settings etc. and fights iOS's own focus-scroll behavior there.
+  const syncPathOverlaysRef = useRef<(() => void) | null>(null);
   const keyboardInsetSyncRef = useRef<(() => void) | null>(null);
   const keyboardInsetResetRef = useRef<(() => void) | null>(null);
-  // Sticky activation latch: the PTY-connect effect below must not open
-  // `/api/pty` until the chat tab has actually been active at least once.
-  // The dashboard mounts ChatPage persistently (hidden) on every route, so
-  // without this gate merely loading /sessions, /system, etc. would spawn the
-  // TUI/agent bootstrap (`Installing TUI dependencies…`). Latching keeps the
-  // PTY alive across later tab switches (the persistence UX) — once true it
-  // stays true.
+
   const [hasActivated, setHasActivated] = useState(isActive);
   useEffect(() => {
     setHasActivated((prev) => latchChatActivation(prev, isActive));
   }, [isActive]);
   const [searchParams, setSearchParams] = useSearchParams();
-  // Lazy-init: the missing-token check happens at construction so the effect
-  // body doesn't have to setState (React 19's set-state-in-effect rule).
-  // In gated (OAuth) mode the server intentionally omits the session token —
-  // the dashboard API layer authenticates the WS via a single-use ticket,
-  // so a missing token there is expected, not an error.
   const tokenMissing =
     typeof window !== "undefined" &&
     !window.__HERMES_SESSION_TOKEN__ &&
@@ -171,19 +230,14 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const [banner, setBanner] = useState<string | null>(() =>
     tokenMissing ? PTY_TOKEN_MISSING_BANNER.text : null,
   );
-  // Which one-click fix (if any) the banner offers next to its text.
   const [bannerAction, setBannerAction] = useState<PtyBannerAction>(() =>
     tokenMissing ? PTY_TOKEN_MISSING_BANNER.action : null,
   );
-  // True after the automatic reconnect ladder used its last attempt: the
-  // overlay then says so and offers "Check server status" alongside Reconnect.
   const [reconnectGaveUp, setReconnectGaveUp] = useState(false);
   const reconnectGaveUpRef = useRef(false);
   useEffect(() => {
     reconnectGaveUpRef.current = reconnectGaveUp;
   }, [reconnectGaveUp]);
-  // Why ptyState is "ended": the agent process exited (/exit or crash), or the
-  // server could not start it at all (close 1011; the reason is in the terminal).
   const [endedReason, setEndedReason] = useState<"exited" | "start-failed">("exited");
   const navigate = useNavigate();
   const [copyState, setCopyState] = useState<"idle" | "copied">("idle");
@@ -193,27 +247,20 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const forceFreshPtyRef = useRef(false);
   const blockedInputNoticeRef = useRef(false);
   const lastResumeReconnectAtRef = useRef(0);
-  // True from the moment the connect effect begins until the socket resolves
-  // (open or close). Guards the page-resume reconnect against firing during
-  // the async ticket/URL await gap where wsRef.current is not yet assigned.
   const connectInFlightRef = useRef(false);
   const connectingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ptyInputLineRef = useRef("");
   const mobileReplacementInputUntilRef = useRef(0);
   const [ptyState, setPtyState] = useState<PtyConnectionState>("connecting");
   const ptyStateRef = useRef<PtyConnectionState>("connecting");
-  // True until the first real PTY payload arrives for a resumed session.
-  // Covers the blank terminal + blinking-cursor window so users don't think
-  // chat is broken; clears as soon as there is something to show.
   const [resumeHydrating, setResumeHydrating] = useState(false);
-  // NS-504: when the agent process exits cleanly (the user typed `/exit`, or
-  // started a new session that ended the current PTY child), the PTY socket
-  // closes with a normal code. Before this fix the terminal just printed
-  // "[session ended]" and went dead — the only recovery was a full page
-  // refresh. `ptyState === "ended"` renders an explicit "Start new session"
-  // affordance; clicking it bumps `reconnectNonce`, which is a dependency of
-  // the connect effect, so a fresh PTY spawns in place.
   const [reconnectNonce, setReconnectNonce] = useState(0);
+
+  // Always-visible inline path action buttons + detected files strip
+  const [inlinePathOverlays, setInlinePathOverlays] = useState<InlinePathOverlay[]>([]);
+  const [detectedFiles, setDetectedFiles] = useState<string[]>([]);
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+
   useEffect(() => {
     ptyStateRef.current = ptyState;
   }, [ptyState]);
@@ -266,9 +313,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     setPtyState("connecting");
     setReconnectNonce((n) => n + 1);
   }, [clearReconnectTimer, searchParams, setSearchParams]);
-  // Clear mobile-input tracking refs when the tab is hidden so stale state
-  // from a previous /chat visit doesn't cause the mobile-replacement logic
-  // to misfire on the next activation (#106403: repeated last character).
+
   useEffect(() => {
     if (!isActive) {
       clearReconnectTimer();
@@ -276,18 +321,9 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       mobileReplacementInputUntilRef.current = 0;
     }
   }, [clearReconnectTimer, isActive]);
-  // Raw state for the mobile side-sheet + a derived value that force-
-  // closes whenever the chat tab isn't active.  The *derived* value is
-  // what side-effects (body-scroll lock, keydown listener, portal render)
-  // key on — that way switching to another tab triggers the effect's
-  // cleanup, releasing the scroll-lock on /sessions etc.  Returning to
-  // /chat re-runs the effect (derived flips back to true) and re-locks.
-  // Keying on the raw state would leak the body.overflow="hidden" across
-  // tabs because the dep wouldn't change on tab switch.
+
   const [mobilePanelOpenRaw, setMobilePanelOpenRaw] = useState(false);
   const mobilePanelOpen = isActive && mobilePanelOpenRaw;
-  // Collapse toggle for the desktop chat side panel (model + sessions),
-  // persisted in localStorage so the choice survives reloads.
   const [chatPanelCollapsed, setChatPanelCollapsed] = useState(
     readChatPanelCollapsed,
   );
@@ -321,21 +357,98 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     () => buildTerminalTheme(terminalBg, terminalFg),
     [terminalBg, terminalFg],
   );
-  // The dashboard keeps ChatPage mounted persistently so the PTY survives tab
-  // switches. That is great for ordinary /chat navigation, but it means query
-  // param changes do NOT remount the component. Resume-in-chat from the
-  // Sessions page relies on `/chat?resume=<id>` changing at runtime, so we must
-  // treat the current resume target as part of the PTY identity and rebuild the
-  // terminal session when it changes.
   const resumeParam = searchParams.get("resume");
-  // Profile-scoped chat: spawn the PTY under the globally selected
-  // management profile. Changing it remounts the terminal (key below /
-  // effect dep) so the user explicitly starts a fresh scoped session.
   const { profile: scopedProfile } = useProfileScope();
-  // Workspace a FRESH chat starts in (`/api/pty?cwd=`), persisted per
-  // management profile (a phone remembers the repo it drives). The connect
-  // effect reads storage directly, so changing the picker never respawns the
-  // live PTY: it applies on the next "New chat".
+
+  // Download any detected local file (Electron IPC -> FastAPI -> Vite dev /@fs/)
+  const downloadFilePath = useCallback(
+    async (filePath: string) => {
+      setDownloadingPath(filePath);
+      try {
+        let blob: Blob;
+
+        const electronFS = (
+          window as unknown as { electronFS?: { readFile?: (p: string) => Promise<string> } }
+        ).electronFS;
+
+        if (electronFS?.readFile) {
+          const text = await electronFS.readFile(filePath);
+          blob = new Blob([text], { type: "application/octet-stream" });
+        } else {
+          const token = window.__HERMES_SESSION_TOKEN__;
+          const params = new URLSearchParams({ path: filePath });
+          if (scopedProfile) params.set("profile", scopedProfile);
+
+          const headers: Record<string, string> = token
+            ? { Authorization: `Bearer ${token}` }
+            : {};
+
+          let response = await fetch(`/api/fs/download?${params.toString()}`, {
+            credentials: "include",
+            headers,
+          });
+
+          if (!response.ok && isKicadPcbPath(filePath)) {
+            response = await fetch(
+              `/api/pcb/read?path=${encodeURIComponent(filePath)}`,
+              {
+                credentials: "include",
+                headers,
+              },
+            );
+          }
+
+          if (!response.ok && import.meta.env.DEV) {
+            const normalized = filePath.replace(/\\/g, "/");
+            const isAbs = /^[a-zA-Z]:\//.test(normalized) || normalized.startsWith("/");
+            if (isAbs) {
+              const fsUrl = normalized.startsWith("/")
+                ? `/@fs${normalized}`
+                : `/@fs/${normalized}`;
+              response = await fetch(fsUrl);
+            }
+          }
+
+          if (!response.ok) {
+            throw new Error(
+              `HTTP ${response.status} downloading ${getFileName(filePath)}`,
+            );
+          }
+
+          blob = await response.blob();
+        }
+
+        const objectUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = objectUrl;
+        anchor.download = getFileName(filePath);
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(objectUrl);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn("[chat file download] failed:", message);
+        setBanner(`File download failed: ${message}`);
+      } finally {
+        setDownloadingPath((curr) => (curr === filePath ? null : curr));
+      }
+    },
+    [scopedProfile],
+  );
+
+  // Navigate to Board Viewer for .kicad_pcb files
+  const openInBoardViewer = useCallback(
+    (filePath: string) => {
+      const params = new URLSearchParams({ path: filePath });
+      if (scopedProfile) params.set("profile", scopedProfile);
+      navigate(`/board-viewer?${params.toString()}`, {
+        state: { filePath, fileName: getFileName(filePath) },
+      });
+    },
+    [navigate, scopedProfile],
+  );
+
   const [workspaceCwd, setWorkspaceCwdState] = useState(() =>
     readStoredWorkspace(scopedProfile),
   );
@@ -346,8 +459,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     },
     [scopedProfile],
   );
-  // Profile switch: show that profile's remembered workspace (state, not an
-  // effect, so no cascading render).
   const [workspaceProfile, setWorkspaceProfile] = useState(scopedProfile);
   if (workspaceProfile !== scopedProfile) {
     setWorkspaceProfile(scopedProfile);
@@ -452,14 +563,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   }, []);
 
   useLayoutEffect(() => {
-    // When hidden (non-chat tab) another page owns the header's end slot.
-    // Don't touch it AT ALL — the persistent chat host mounts (plugin
-    // manifests resolving) and updates AFTER the routed page's layout
-    // effect has already filled the slot, so even a "defensive"
-    // setEnd(null) here wipes that page's header buttons (Cron "Create",
-    // Profiles "Build", …). Ownership rule: only write to the slot while
-    // /chat is the active route AND the narrow layout needs the button;
-    // the effect cleanup handles removal on every transition out.
     if (!isActive || !narrow) return;
     setEnd(
       <Button
@@ -493,26 +596,21 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   };
 
   useEffect(() => {
-    // Don't spawn the chat PTY (and the TUI/agent bootstrap it triggers)
-    // until the chat tab has been activated. Prevents the persistently
-    // mounted, hidden ChatPage from opening `/api/pty` on every dashboard
-    // page. Sticky, so switching away from /chat keeps the PTY alive.
     if (!hasActivated) return;
 
     const host = hostRef.current;
     if (!host) return;
-    // Captured once so the effect cleanup doesn't re-read the ref (which
-    // may point elsewhere by then — react-hooks/exhaustive-deps).
     const termWrap = termWrapRef.current;
 
     const token = window.__HERMES_SESSION_TOKEN__;
     const gated = !!window.__HERMES_AUTH_REQUIRED__;
-    // Banner already initialised above; just bail before wiring xterm/WS.
-    // In gated mode the token is absent by design — api.buildWsUrl() mints
-    // a WS ticket instead, so don't bail; let the effect reach that path.
     if (!token && !gated) {
       return;
     }
+
+    let unmounting = false;
+    setDetectedFiles([]);
+    setInlinePathOverlays([]);
 
     const tierW0 = terminalTierWidthPx(host);
     const term = new Terminal({
@@ -525,68 +623,23 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       fontWeight: "400",
       fontWeightBold: "700",
       macOptionIsMeta: true,
-      // Hold Option (Alt on Linux/Windows) to force native text selection
-      // even when the inner Hermes TUI has enabled xterm mouse-events
-      // mode (CSI ?1000h family). Without this, click-and-drag in the
-      // chat canvas selects nothing and Cmd+C falls back to copying the
-      // entire visible buffer, which is rarely what the user wants.
-      // See #25720.
       macOptionClickForcesSelection: true,
-      // Right-click selects the word under the pointer. xterm.js default
-      // is false; enabling it gives users a single-action selection
-      // path on top of the modifier-based bypass above.
       rightClickSelectsWord: true,
-      // Browser-embedded chat runs the TUI in inline mode. Keep transcript
-      // history in xterm.js so the browser wheel can scroll it directly.
       scrollback: 5000,
-      screenReaderMode: true, // AT textarea; composer a11y (#36784)
+      screenReaderMode: true,
       theme: terminalTheme,
     });
     termRef.current = term;
 
-    // --- Clipboard integration ---------------------------------------
-    //
-    // Four independent paths all route to the system clipboard:
-    //
-    //   1. **Selection → Ctrl+C (or Cmd+C on macOS).**  Ink's own handler
-    //      in useInputHandlers.ts turns Ctrl+C into a copy when the
-    //      terminal has a selection, then emits an OSC 52 escape.  Our
-    //      OSC 52 handler below decodes that escape and writes to the
-    //      browser clipboard — so the flow works just like it does in
-    //      `hermes --tui`.
-    //
-    //   2. **Ctrl/Cmd+Shift+C.**  Belt-and-suspenders shortcut that
-    //      operates directly on xterm's selection, useful if the TUI
-    //      ever stops listening (e.g. overlays / pickers) or if the user
-    //      has selected with the mouse outside of Ink's selection model.
-    //
-    //   3. **Ctrl/Cmd+Shift+V.**  Prefers clipboard.read() for images
-    //      (upload → `/image`), else readText() into term.paste().
-    //      preventDefault here suppresses the DOM paste event, so image
-    //      handling must live in this key path — not only the host
-    //      listener below.
-    //
-    //   4. **DOM paste / drop on the host.**  Bare Ctrl+V and context-menu
-    //      paste fire a ClipboardEvent; drag-drop lands files. Image
-    //      payloads upload to HERMES_HOME/images then drive `/image`.
-    //
-    // OSC 52 reads (terminal asking to read the clipboard) are not
-    // supported — that would let any content the TUI renders exfiltrate
-    // the user's clipboard.
     term.parser.registerOscHandler(52, (data) => {
-      // Format: "<targets>;<base64 | '?'>"
       const semi = data.indexOf(";");
       if (semi < 0) return false;
       const payload = data.slice(semi + 1);
-      if (payload === "?" || payload === "") return false; // read/clear — ignore
+      if (payload === "?" || payload === "") return false;
       try {
         const binary = atob(payload);
         const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
         const text = new TextDecoder("utf-8").decode(bytes);
-        // copyTextToClipboard falls back to a selection-based copy when the
-        // Clipboard API is unavailable (plain-HTTP deployments) or when the
-        // write is rejected — e.g. the OSC 52 response arriving outside the
-        // original keydown event's activation ("user gesture" requirement).
         void copyTextToClipboard(text).then((copied) => {
           if (!copied) {
             console.warn("[dashboard clipboard] OSC 52 write failed");
@@ -601,11 +654,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     const isMac =
       typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
-    // ── Image paste / drop ───────────────────────────────────────────────
-    // The Chat tab is an xterm mirror of a TUI inside the gateway. Server-side
-    // clipboard.paste / xclip never see the browser clipboard, so image paste
-    // must upload browser bytes to HERMES_HOME/images, then drive `/image`
-    // over the PTY (same burst-then-Return timing as handleCopyLast).
     let imageUploadDisposed = false;
     const pasteDelay = () =>
       new Promise<void>((resolve) => window.setTimeout(resolve, 40));
@@ -653,21 +701,9 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
 
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
-
-      // Tab/Shift+Tab escape the terminal (WCAG 2.1.2); xterm stores one
-      // key handler per Terminal, so a second registration overwrites this one.
       if (ev.key === "Tab") return false;
 
-      // Copy: Cmd+C on macOS, Ctrl+C or Ctrl+Shift+C elsewhere. Copy only
-      // when xterm has a selection; without one Ctrl+C still reaches the TUI
-      // as SIGINT.
-      // Paste: Cmd+Shift+V on macOS, Ctrl+Shift+V on others.
       const copyModifier = isMac ? ev.metaKey : ev.ctrlKey;
-      // Paste on BARE Ctrl+V too (not only Ctrl+Shift+V). Bare Ctrl+V otherwise
-      // falls through to the TUI, whose server-side clipboard read can't see the
-      // browser/OS clipboard → "No image found in clipboard". Routing Ctrl+V
-      // through the same navigator.clipboard path below makes it paste
-      // image-or-text correctly, like Ctrl+Shift+V.
       const pasteModifier = isMac ? ev.metaKey : ev.ctrlKey;
 
       const terminalSelection = term.getSelection();
@@ -682,36 +718,22 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
           (copyModifier && ev.shiftKey && ev.key.toLowerCase() === "c")) &&
         terminalSelection
       ) {
-        // Direct copy inside the keydown handler preserves the user
-        // gesture — async round-trips through OSC 52 can lose activation
-        // and fail with "Document is not focused". copyTextToClipboard
-        // additionally covers insecure (plain-HTTP) contexts where the
-        // Clipboard API is unavailable.
         void copyTextToClipboard(terminalSelection).then((copied) => {
           if (!copied) {
             console.warn("[dashboard clipboard] direct copy failed");
           }
         });
-        // Clear xterm.js's highlight after copy (matches gnome-terminal).
         term.clearSelection();
         ev.preventDefault();
         return false;
       }
 
-      // Ctrl+Backspace → delete previous word. xterm.js sends bare DEL
-      // regardless of modifier, so word-delete never reaches the TUI on its
-      // own. Send ^W (0x17), which readline / prompt_toolkit treat as
-      // delete-word-backward. (Ctrl+W can't be used in a browser tab — it's a
-      // reserved shortcut that closes the tab and preventDefault has no effect;
-      // for Ctrl+W muscle memory use the Electron desktop app.)
       if (shortcut === "delete-word-backward") {
         ev.preventDefault();
         sendPtyShortcutSequence(wsRef.current, ptyStateRef.current, "\x17");
         return false;
       }
 
-      // Ctrl+Delete → delete next word. Mirror of Ctrl+Backspace; sends Alt+d
-      // (ESC d), the readline / prompt_toolkit kill-word-forward binding.
       if (shortcut === "delete-word-forward") {
         ev.preventDefault();
         sendPtyShortcutSequence(wsRef.current, ptyStateRef.current, "\x1bd");
@@ -719,9 +741,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       }
 
       if (pasteModifier && ev.key.toLowerCase() === "v") {
-        // preventDefault suppresses the DOM paste event, so image paste must
-        // be handled here via clipboard.read() — readText() alone misses
-        // image-only clipboards (the Discord / #24860 failure mode).
         ev.preventDefault();
         void (async () => {
           try {
@@ -765,8 +784,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     fitRef.current = fit;
     term.loadAddon(fit);
 
-    // Dashboard chat should scroll the browser-side transcript, not send
-    // mouse-wheel protocol bytes through the PTY.
     term.attachCustomWheelEventHandler((ev) => {
       const delta = ev.deltaY;
       if (!delta) {
@@ -789,31 +806,160 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     term.loadAddon(new WebLinksAddon());
 
     let mobileInputCleanup: (() => void) | null = null;
-    // xterm occasionally drops committed dead-key/IME text instead of emitting
-    // onData. The compositionend event supplies the authoritative text.
     let sendComposedText: (data: string) => void = () => undefined;
     const compositionForwarder = createPtyCompositionForwarder((data) => {
       sendComposedText(data);
     });
     term.open(host);
 
-    // IME composition guard (fixes #52111).
-    //
-    // React 18's root-level event delegation intercepts keydown events with
-    // keyCode 229 (the "composition in progress" signal sent by the browser
-    // during non-Latin IME input) and synthesises an onCompositionStart
-    // event.  That synthetic path sets internal composing state that
-    // interferes with xterm.js's own IME handling on its hidden textarea,
-    // causing the first keystroke of each composition chunk to be silently
-    // dropped — most visible with Cyrillic (Ukrainian/Russian) on
-    // Firefox-based browsers, but affects any locale that uses composition
-    // events (CJK, Arabic, Hebrew).
-    //
-    // xterm.js relies on native compositionstart/compositionend on its
-    // internal textarea, not on keydown, so blocking the keyCode-229
-    // keydown from reaching React's delegation layer is safe.  The listener
-    // sits in the *capture* phase on the terminal host so it fires before
-    // the event bubbles up to the React root.
+    // ========================================================================
+    // ALWAYS-VISIBLE INLINE PATH OVERLAYS & DETECTED FILES SCANNER
+    // ========================================================================
+    let overlayRaf = 0;
+    let pathScanTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const syncInlinePathOverlays = () => {
+      if (unmounting || !termWrap || !host.isConnected) return;
+      const screenEl = host.querySelector(".xterm-screen") as HTMLElement | null;
+      if (!screenEl) return;
+
+      const wrapRect = termWrap.getBoundingClientRect();
+      const screenRect = screenEl.getBoundingClientRect();
+      if (screenRect.width <= 0 || screenRect.height <= 0) return;
+
+      const cols = Math.max(1, term.cols);
+      const rows = Math.max(1, term.rows);
+      const cellW = screenRect.width / cols;
+      const cellH = screenRect.height / rows;
+      const offsetX = screenRect.left - wrapRect.left;
+      const offsetY = screenRect.top - wrapRect.top;
+
+      const buf = term.buffer.active;
+      const vpStart = buf.viewportY;
+      const vpEnd = Math.min(buf.length - 1, vpStart + rows - 1);
+
+      const nextOverlays: InlinePathOverlay[] = [];
+      let row = vpStart;
+
+      while (row <= vpEnd) {
+        const logical = readLogicalLine(buf, row, cols);
+        if (!logical) {
+          row += 1;
+          continue;
+        }
+
+        const matches = extractFilePaths(logical.text);
+        for (const m of matches) {
+          const endIdx = m.end - 1;
+          const endBufRow = logical.startRow + Math.floor(endIdx / cols);
+          const visibleRow = endBufRow - vpStart;
+          if (visibleRow < 0 || visibleRow >= rows) continue;
+
+          let endCol = (endIdx % cols) + 1;
+          const nextChar = logical.text[m.end];
+          if (nextChar === "`" || nextChar === '"' || nextChar === "'") {
+            endCol += 1;
+          }
+
+          const isPcb = isKicadPcbPath(m.path);
+          const pillW = isPcb ? 52 : 26;
+          const rawX = offsetX + endCol * cellW + 6;
+          const x = Math.round(
+            Math.max(offsetX + 4, Math.min(rawX, offsetX + screenRect.width - pillW - 4)),
+          );
+          const y = Math.round(
+            offsetY + visibleRow * cellH + Math.max(0, (cellH - 20) / 2),
+          );
+
+          nextOverlays.push({
+            key: `${endBufRow}:${m.start}:${m.path}`,
+            path: m.path,
+            x,
+            y,
+          });
+        }
+
+        row = logical.endRow + 1;
+      }
+
+      setInlinePathOverlays((prev) => {
+        if (
+          prev.length === nextOverlays.length &&
+          prev.every(
+            (p, i) =>
+              p.key === nextOverlays[i].key &&
+              p.x === nextOverlays[i].x &&
+              p.y === nextOverlays[i].y,
+          )
+        ) {
+          return prev;
+        }
+        return nextOverlays;
+      });
+    };
+
+    const scheduleOverlaySync = () => {
+      if (overlayRaf) return;
+      overlayRaf = requestAnimationFrame(() => {
+        overlayRaf = 0;
+        syncInlinePathOverlays();
+      });
+    };
+    syncPathOverlaysRef.current = scheduleOverlaySync;
+
+    const scanTerminalForPaths = () => {
+      if (unmounting) return;
+      const buf = term.buffer.active;
+      const cols = Math.max(1, term.cols);
+      const startRow = Math.max(0, buf.length - 300);
+      const found: string[] = [];
+      const seen = new Set<string>();
+
+      let row = startRow;
+      while (row < buf.length) {
+        const logical = readLogicalLine(buf, row, cols);
+        if (!logical) {
+          row += 1;
+          continue;
+        }
+        for (const m of extractFilePaths(logical.text)) {
+          if (!seen.has(m.path)) {
+            seen.add(m.path);
+            found.push(m.path);
+          }
+        }
+        row = logical.endRow + 1;
+      }
+
+      if (!found.length) return;
+      const ordered = found.reverse().slice(0, 20);
+      setDetectedFiles((prev) => {
+        if (
+          prev.length === ordered.length &&
+          prev.every((p, idx) => p === ordered[idx])
+        ) {
+          return prev;
+        }
+        return ordered;
+      });
+    };
+
+    const viewportEl = host.querySelector(".xterm-viewport");
+    viewportEl?.addEventListener("scroll", scheduleOverlaySync, { passive: true });
+
+    const renderOverlayDisposable = term.onRender(() => {
+      scheduleOverlaySync();
+    });
+
+    const pathScanDisposable = term.onWriteParsed(() => {
+      scheduleOverlaySync();
+      if (pathScanTimer) clearTimeout(pathScanTimer);
+      pathScanTimer = setTimeout(() => {
+        pathScanTimer = null;
+        scanTerminalForPaths();
+      }, 150);
+    });
+
     const _imeCompositionGuard = (e: KeyboardEvent) => {
       if (e.keyCode === 229 || e.key === "Process") {
         e.stopPropagation();
@@ -856,25 +1002,12 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       };
     }
 
-    // WebGL draws from a texture atlas sized with device pixels. On phones and
-    // in DevTools device mode that often produces *visually* much larger cells
-    // than `fontSize` suggests — users see "huge" text even at 7–9px settings.
-    // The canvas/DOM renderer tracks `fontSize` faithfully; use it for narrow
-    // hosts.  Wide layouts still get WebGL for crisp box-drawing — but only
-    // where WebGL actually works. Safari's atlas garbles box-drawing glyphs
-    // (#18773), hosts whose only GL is a software rasterizer (llvmpipe,
-    // SwiftShader) crash the addon with "(regl) webgl not supported"
-    // (#45520), and without any GL context there is nothing to load at all.
-    // Everything else falls back to the default DOM renderer.
     const userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "";
     const useWebgl = shouldUseWebglRenderer({
       layoutWidthPx: terminalTierWidthPx(host),
       userAgent,
       support: probeWebglSupport(document),
     });
-    // Set once the addon is live; the PTY write path below drops it again if
-    // shaping-requiring text (Bengali conjuncts, Devanagari, Khmer…) arrives,
-    // so xterm re-renders through the DOM renderer (#58685).
     let webglAddon: { dispose(): void } | null = null;
     if (useWebgl) {
       try {
@@ -890,23 +1023,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       }
     }
 
-    // Initial fit + resize observer.  fit.fit() reads the container's
-    // current bounding box and resizes the terminal grid to match.
-    //
-    // The subtle bit: the dashboard has CSS transitions on the container
-    // (backdrop fade-in, rounded corners settling as fonts load).  If we
-    // call fit() at mount time, the bounding box we measure is often 1-2
-    // cell widths off from the final size.  ResizeObserver *does* fire
-    // when the container settles, but if the pixel delta happens to be
-    // smaller than one cell's width, fit() computes the same integer
-    // (cols, rows) as before and doesn't emit onResize — so the PTY
-    // never learns the final size.  Users see truncated long lines until
-    // they resize the browser window.
-    //
-    // We force one extra fit + explicit RESIZE send after two animation
-    // frames.  rAF→rAF guarantees one layout commit between the two
-    // callbacks, giving CSS transitions and font metrics time to finalize
-    // before we take the authoritative measurement.
     let hostSyncRaf = 0;
     const scheduleHostSync = () => {
       if (hostSyncRaf) return;
@@ -918,9 +1034,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
 
     let metricsDebounce: ReturnType<typeof setTimeout> | null = null;
     const syncTerminalMetrics = () => {
-      // display:none hosts have clientWidth/Height = 0, which fit() turns
-      // into a 1x1 terminal.  Skip entirely while hidden; the visibility
-      // effect below runs another fit as soon as the tab is shown again.
       if (!host.isConnected || host.clientWidth <= 0 || host.clientHeight <= 0) {
         return;
       }
@@ -953,6 +1066,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       ) {
         wsRef.current.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
       }
+      scheduleOverlaySync();
     };
     syncMetricsRef.current = syncTerminalMetrics;
 
@@ -967,16 +1081,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     const ro = new ResizeObserver(() => scheduleHostSync());
     ro.observe(host);
 
-    // NS-434: soft-keyboard inset. On mobile the keyboard overlays the
-    // layout viewport instead of resizing it (iOS always; Android Chrome
-    // under the default `resizes-visual` — we ask for `resizes-content`
-    // in the viewport meta, but can't rely on it). The host's bounding
-    // box therefore doesn't change when the keyboard opens, fit() computes
-    // identical (cols, rows), and Ink keeps drawing the input line under
-    // the keyboard. Measure the obscured region via visualViewport and
-    // apply it as bottom padding on the terminal wrapper — that *does*
-    // shrink the host, so the ResizeObserver refit path kicks in and the
-    // PTY re-lays-out above the keyboard.
     let appliedKeyboardInset = 0;
     const syncKeyboardInset = () => {
       const wrap = termWrap;
@@ -1018,11 +1122,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     };
 
     window.addEventListener("resize", scheduleSyncTerminalMetrics);
-    // The visualViewport listeners that drive `onViewportChange` are NOT
-    // attached here: ChatPage is persistently mounted (hidden) on every
-    // dashboard route, so they are attached/detached by the isActive-gated
-    // effect below via these refs. Attaching them unconditionally made the
-    // scroll pin fire when a soft keyboard opened on any page.
     keyboardInsetSyncRef.current = onViewportChange;
     keyboardInsetResetRef.current = () => {
       appliedKeyboardInset = 0;
@@ -1038,12 +1137,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     scheduleHostSync();
     requestAnimationFrame(() => scheduleHostSync());
 
-    // Double-rAF authoritative fit.  On the second frame the layout has
-    // committed at least once since mount; fit.fit() then reads the
-    // stable container size.  We always send a RESIZE escape afterwards
-    // (even if fit's cols/rows didn't change, so the PTY has the same
-    // dims registered as our JS state — prevents a drift where Ink
-    // thinks the terminal is one col bigger than what's on screen).
     let settleRaf1 = 0;
     let settleRaf2 = 0;
     settleRaf1 = requestAnimationFrame(() => {
@@ -1054,21 +1147,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       });
     });
 
-    // The rAF fits above still measure the fallback font if JetBrains Mono
-    // hasn't swapped in yet (#92899).
     const stopFontRefit = refitWhenTerminalFontLoads(term, syncTerminalMetrics);
 
-    // WebSocket. In gated mode (``window.__HERMES_AUTH_REQUIRED__``) this
-    // awaits a single-use ticket via /api/auth/ws-ticket before opening;
-    // in loopback mode it resolves synchronously against the injected
-    // session token. The IIFE keeps the outer effect synchronous so its
-    // ``return cleanup`` stays at the top level; handlers + disposables
-    // are hoisted to ``let`` bindings the cleanup closes over.
-    let unmounting = false;
-    // The implicit active-session fallback (no `?resume=` on the URL) only
-    // becomes known once the server's control frame arrives (see
-    // `ws.onmessage` below) — everything gated on "is this a resume replay"
-    // reads this instead of `resumeParam` directly (#93518).
     let effectiveResume = resumeParam;
     let onDataDisposable: { dispose(): void } | null = null;
     let onResizeDisposable: { dispose(): void } | null = null;
@@ -1112,9 +1192,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     }
     const forceFresh = forceFreshPtyRef.current;
     forceFreshPtyRef.current = false;
-    // A connect attempt is now in flight — set synchronously (before the async
-    // socket-open IIFE below awaits its ticket URL) so a page-resume event in
-    // that gap doesn't fire a redundant reconnect (wsRef isn't assigned yet).
     connectInFlightRef.current = true;
     const clearConnectingTimer = () => {
       if (connectingTimerRef.current) {
@@ -1122,11 +1199,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         connectingTimerRef.current = null;
       }
     };
-    // The pre-socket half of the connect. A ticket request that rejects or
-    // never settles leaves no socket behind, so neither `onclose` nor the
-    // NS-591 CONNECTING timer (armed after `new WebSocket` below) can recover
-    // it. `ticketSuperseded` invalidates a late ticket result so a timed-out
-    // attempt cannot open a socket behind the replacement this schedules.
     let ticketSuperseded = false;
     let ticketTimer: ReturnType<typeof setTimeout> | null = null;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -1142,18 +1214,11 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         ticketTimer = null;
       }
     };
-    // `code` is null when the attempt died before any socket existed — the
-    // banner then omits the "(code N)" suffix rather than inventing one.
     const scheduleReconnect = (code: number | null) => {
-      // ChatPage remains mounted behind other dashboard routes. Do not churn
-      // through reconnect attempts while it is inactive or the document is
-      // hidden; the page-resume listener starts one when the user returns.
       if (
         !isActiveRef.current ||
         (typeof document !== "undefined" && document.visibilityState === "hidden")
       ) {
-        // Clear any stale banner (e.g. a failed image upload): the resume
-        // listener refuses to reconnect while a banner sits on a closed PTY.
         setBanner(null);
         setBannerAction(null);
         setPtyState("closed");
@@ -1163,8 +1228,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         return;
       }
       if (ptyReconnectExhausted(reconnectAttemptRef.current, PTY_RECONNECT_MAX_ATTEMPTS)) {
-        // The last automatic attempt also failed: stop chasing a dead
-        // backend and tell the user so, with the manual affordances.
         console.warn(`[chat] PTY reconnect gave up after ${PTY_RECONNECT_MAX_ATTEMPTS} attempts (last code=${code ?? "none"})`);
         setBanner(null);
         setBannerAction(null);
@@ -1184,7 +1247,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         setReconnectNonce((n) => n + 1);
       }, delayMs);
     };
-    // Give up on the ticket phase and hand off to the ordinary backoff.
     const failTicketAttempt = () => {
       ticketSuperseded = true;
       clearTicketTimer();
@@ -1196,17 +1258,9 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       const params: Record<string, string> = { channel };
       if (resumeParam) params.resume = resumeParam;
       if (forceFresh) params.fresh = "1";
-      // Picked workspace: only meaningful for a fresh chat (a resumed session
-      // keeps its own cwd); the server validates the directory exists.
       const pickedWorkspace = resumeParam ? "" : readStoredWorkspace(scopedProfile);
       if (pickedWorkspace) params.cwd = pickedWorkspace;
-      // Keep-alive identity: reattach to this tab's living PTY across
-      // refresh/transient drops. A forced-fresh start rotates the token so
-      // the previous keep-alive PTY is not reattached (registry reaps it).
       params.attach = await ptyAttachToken(forceFresh);
-      // Profile-scoped chat: the PTY child gets HERMES_HOME pointed at the
-      // selected profile, so the conversation runs with that profile's model,
-      // skills, memory, and sessions (see web_server._resolve_chat_argv).
       if (scopedProfile) params.profile = scopedProfile;
 
       ticketTimer = setTimeout(() => {
@@ -1232,10 +1286,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
-      // W2 (NS-591): a mobile socket can wedge in CONNECTING after a radio
-      // handoff and never fire onclose, so neither the resume predicate nor
-      // scheduleReconnect can recover it. Force-close if it hasn't opened
-      // within the budget; the resulting onclose routes into scheduleReconnect.
       clearConnectingTimer();
       connectingTimerRef.current = setTimeout(() => {
         connectingTimerRef.current = null;
@@ -1248,241 +1298,159 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         }
       }, PTY_CONNECTING_TIMEOUT_MS);
 
-    ws.onopen = () => {
-      clearReconnectTimer();
-      clearConnectingTimer();
-      connectInFlightRef.current = false;
-      reconnectAttemptRef.current = 0;
-      setBanner(null);
-      setBannerAction(null);
-      setReconnectGaveUp(false);
-      setPtyState("open");
-      blockedInputNoticeRef.current = false;
-      // Connected — cancel any pending reconnect from a prior transient drop.
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
-      }
-      // Send the initial RESIZE immediately so Ink has *a* size to lay
-      // out against on its first paint.  The double-rAF block above will
-      // follow up with the authoritative measurement — at worst Ink
-      // reflows once after the PTY boots, which is imperceptible.
-      const sendTerminalResize = () => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
+      ws.onopen = () => {
+        clearReconnectTimer();
+        clearConnectingTimer();
+        connectInFlightRef.current = false;
+        reconnectAttemptRef.current = 0;
+        setBanner(null);
+        setBannerAction(null);
+        setReconnectGaveUp(false);
+        setPtyState("open");
+        blockedInputNoticeRef.current = false;
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
+        const sendTerminalResize = () => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
+          }
+        };
+        sendTerminalResize();
+        keepaliveTimer = setInterval(sendTerminalResize, PTY_KEEPALIVE_INTERVAL_MS);
+        if (resumeParam) stickToBottomRef.current = true;
+        const learnSeed = searchParams.get("learn");
+        if (learnSeed) {
+          const next = new URLSearchParams(searchParams);
+          next.delete("learn");
+          setSearchParams(next, { replace: true });
+          const cmd = `/learn ${learnSeed}`.trim();
+          setTimeout(() => {
+            try {
+              wsRef.current?.send(cmd + "\r");
+            } catch {
+              /* PTY not ready / closed — user can retype */
+            }
+          }, 800);
         }
       };
-      sendTerminalResize();
-      // Application-level keepalive: browsers cannot send WS ping frames, and a
-      // loopback-bound dashboard behind a reverse proxy gets no server pings
-      // either, so a quiet PTY socket is idle traffic to any proxy timeout.
-      // Runs whenever the socket is open — a hidden tab still owns its PTY.
-      keepaliveTimer = setInterval(sendTerminalResize, PTY_KEEPALIVE_INTERVAL_MS);
-      // Resumed sessions replay scrollback over the socket. Start pinned to
-      // the bottom so the latest output is in view; released once the user
-      // scrolls up (#59591).
-      if (resumeParam) stickToBottomRef.current = true;
-      // One-shot: a ?learn=<text> param (set by the Skills page "Learn a
-      // skill" panel) is typed into the composer as a /learn command once the
-      // PTY is up. /learn resolves via command.dispatch → a normal agent turn,
-      // so this reuses the existing composer path — no special PTY protocol.
-      const learnSeed = searchParams.get("learn");
-      if (learnSeed) {
-        const next = new URLSearchParams(searchParams);
-        next.delete("learn");
-        setSearchParams(next, { replace: true });
-        const cmd = `/learn ${learnSeed}`.trim();
-        // Delay so Ink's composer has mounted and grabbed focus before input.
-        setTimeout(() => {
-          try {
-            wsRef.current?.send(cmd + "\r");
-          } catch {
-            /* PTY not ready / closed — user can retype */
+
+      const decoder = new TextDecoder();
+      const sanitizer = new PtyResumeSanitizer();
+      const beginResumeReplay = () => {
+        stickToBottomRef.current = true;
+        if (!eraseSuppressionTimer) {
+          eraseSuppressionTimer = setTimeout(() => {
+            eraseSuppressionTimer = null;
+            sanitizer.endEraseSuppression();
+          }, PTY_RESUME_SANITIZE_WINDOW_MS);
+        }
+        if (!resumeMaxTimer) {
+          setResumeHydrating(true);
+          resumeMaxTimer = setTimeout(
+            finishResumeHydration,
+            PTY_RESUME_LOADING_MAX_MS,
+          );
+        }
+      };
+      if (resumeParam) {
+        beginResumeReplay();
+      }
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === "string") {
+          const resumeId = parseResumeControlMessage(ev.data);
+          if (resumeId) {
+            effectiveResume = resumeId;
+            beginResumeReplay();
+            return;
           }
-        }, 800);
-      }
-    };
+        }
+        const text =
+          typeof ev.data === "string"
+            ? ev.data
+            : decoder.decode(new Uint8Array(ev.data as ArrayBuffer), {
+                stream: true,
+              });
+        const rendered = effectiveResume ? sanitizer.next(text) : text;
+        const followScroll = shouldFollowPtyOutput(
+          effectiveResume,
+          stickToBottomRef.current,
+        )
+          ? () => termRef.current?.scrollToBottom()
+          : undefined;
+        if (webglAddon && textNeedsDomShaping(text)) {
+          try {
+            webglAddon.dispose();
+          } catch {
+            /* already gone */
+          }
+          webglAddon = null;
+        }
+        term.write(rendered, followScroll);
+        noteResumePtyChunk(rendered);
+      };
 
-    // Session resume: Ink's two-pass virtual scroll floods the PTY with
-    // erase codes and blank-line bursts while replaying a long session.
-    // Suppress them for a bounded window after connect, then let ordinary
-    // in-place redraws through untouched. See pty-resume-sanitizer.ts.
-    const decoder = new TextDecoder();
-    const sanitizer = new PtyResumeSanitizer();
-    const beginResumeReplay = () => {
-      stickToBottomRef.current = true;
-      if (!eraseSuppressionTimer) {
-        eraseSuppressionTimer = setTimeout(() => {
-          eraseSuppressionTimer = null;
-          sanitizer.endEraseSuppression();
-        }, PTY_RESUME_SANITIZE_WINDOW_MS);
-      }
-      if (!resumeMaxTimer) {
-        setResumeHydrating(true);
-        resumeMaxTimer = setTimeout(
-          finishResumeHydration,
-          PTY_RESUME_LOADING_MAX_MS,
-        );
-      }
-    };
-    if (resumeParam) {
-      beginResumeReplay();
-    }
-
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === "string") {
-        // The active-session fallback (no `?resume=` on the URL) tells us
-        // via a one-off JSON control frame that a replay is starting (#93518,
-        // see `pty_ws` in web_server.py). Real PTY output always arrives as
-        // binary frames, so any text frame is a candidate; anything that
-        // isn't this control shape (e.g. the ANSI "Chat unavailable" banners
-        // pty_ws sends as text on failure) falls through to the write path
-        // below unchanged.
-        const resumeId = parseResumeControlMessage(ev.data);
-        if (resumeId) {
-          effectiveResume = resumeId;
-          beginResumeReplay();
+      ws.onclose = (ev) => {
+        clearKeepaliveTimer();
+        if (effectiveResume) {
+          clearEraseSuppressionTimer();
+          try {
+            term.write(sanitizer.flush());
+          } catch {
+            /* ignore */
+          }
+        }
+        wsRef.current = null;
+        connectInFlightRef.current = false;
+        clearConnectingTimer();
+        if (unmounting) {
           return;
         }
-      }
-      const text =
-        typeof ev.data === "string"
-          ? ev.data
-          : decoder.decode(new Uint8Array(ev.data as ArrayBuffer), {
-              stream: true,
-            });
-      // Gate hydration on the payload actually written to xterm. The
-      // sanitizer can turn a nonempty erase-only / all-newline / partial-CSI
-      // resume frame into "" (pty-resume-sanitizer.ts); keying off raw `text`
-      // would hide the wait notice while the terminal is still blank.
-      const rendered = effectiveResume ? sanitizer.next(text) : text;
-      // Resume replay lands over many write chunks; pin the viewport to the
-      // bottom as each chunk COMMITS (xterm write callback) instead of
-      // guessing with a fixed delay, and release the pin the moment the user
-      // scrolls up to read the backlog (#59591).
-      const followScroll = shouldFollowPtyOutput(
-        effectiveResume,
-        stickToBottomRef.current,
-      )
-        ? () => termRef.current?.scrollToBottom()
-        : undefined;
-      // Complex scripts (Bengali conjuncts etc.) cannot be drawn from a
-      // per-glyph atlas — the first such payload swaps to the DOM renderer,
-      // whose text shaping renders them properly (#58685). Disposing the
-      // addon makes xterm fall back and redraw on its own.
-      if (webglAddon && textNeedsDomShaping(text)) {
-        try {
-          webglAddon.dispose();
-        } catch {
-          /* already gone */
+        const why = ev.reason ? ` reason=${ev.reason}` : "";
+        console.warn(`[chat] PTY WebSocket closed code=${ev.code}${why}`);
+        if (ev.code === 4401 && maybeReloadForLoopbackWsAuthFailure(ev.code)) {
+          return;
         }
-        webglAddon = null;
-      }
-      term.write(rendered, followScroll);
-      noteResumePtyChunk(rendered);
-    };
-
-    ws.onclose = (ev) => {
-      clearKeepaliveTimer();
-      // Drain buffered sanitizer state. A buffered partial escape is dropped
-      // (writing an unterminated CSI would wedge xterm's parser); a buffered
-      // newline run is emitted collapsed.
-      if (effectiveResume) {
-        clearEraseSuppressionTimer();
-        try {
-          term.write(sanitizer.flush());
-        } catch {
-          /* ignore */
+        const rejection = ptyRejectionBanner(ev.code);
+        if (rejection) {
+          setPtyState("closed");
+          setBanner(rejection.text);
+          setBannerAction(rejection.action);
+          return;
         }
-      }
-      wsRef.current = null;
-      connectInFlightRef.current = false;
-      clearConnectingTimer();
-      if (unmounting) {
-        return;
-      }
-      // Surface the real cause to the browser console on every close so a
-      // "chat won't connect" report can be diagnosed without server access.
-      // The server sends a machine-parseable reason on every rejection (see
-      // pty_ws in web_server.py); echo it verbatim alongside the close code.
-      const why = ev.reason ? ` reason=${ev.reason}` : "";
-      console.warn(`[chat] PTY WebSocket closed code=${ev.code}${why}`);
-      if (ev.code === 4401 && maybeReloadForLoopbackWsAuthFailure(ev.code)) {
-        return;
-      }
-      // Server-side rejections (stale token, host mismatch, no PTY endpoint,
-      // non-loopback client). `ev.reason` is a machine identifier — it went
-      // to the console above; the user gets a sentence and, where a reload
-      // fixes it, a Reload button.
-      const rejection = ptyRejectionBanner(ev.code);
-      if (rejection) {
-        setPtyState("closed");
-        setBanner(rejection.text);
-        setBannerAction(rejection.action);
-        return;
-      }
-      if (ev.code === 1011) {
-        // The server could not start the chat (node missing, bad profile,
-        // too many terminals open) and already printed why in red inside the
-        // terminal. Render the restart affordance instead of a dead pane.
-        setEndedReason("start-failed");
-        setPtyState("ended");
-        return;
-      }
-      // Keep-alive close-code contract (web_server.pty_ws + pty_session):
-      //   4410 = the agent PROCESS exited (real end) → restart affordance.
-      //   4409 = superseded by a newer tab attaching the same token → stay quiet.
-      if (ev.code === 4410) {
+        if (ev.code === 1011) {
+          setEndedReason("start-failed");
+          setPtyState("ended");
+          return;
+        }
+        if (ev.code === 4410) {
+          term.write(`\r\n\x1b[90m${PTY_SESSION_ENDED_TERMINAL_LINE}\x1b[0m\r\n`);
+          setEndedReason("exited");
+          setPtyState("ended");
+          return;
+        }
+        if (ev.code === 4409) {
+          setPtyState("closed");
+          return;
+        }
+        if (
+          !ev.wasClean ||
+          ev.code === 1001 ||
+          ev.code === 1006 ||
+          ev.code === 1012 ||
+          ev.code === 1013
+        ) {
+          scheduleReconnect(ev.code);
+          return;
+        }
         term.write(`\r\n\x1b[90m${PTY_SESSION_ENDED_TERMINAL_LINE}\x1b[0m\r\n`);
         setEndedReason("exited");
         setPtyState("ended");
-        return;
-      }
-      if (ev.code === 4409) {
-        setPtyState("closed");
-        return;
-      }
-      if (
-        !ev.wasClean ||
-        ev.code === 1001 ||
-        ev.code === 1006 ||
-        ev.code === 1012 ||
-        ev.code === 1013
-      ) {
-        // Transient transport drop (refresh, sleep/wake, signal loss), or a
-        // clean server-side restart signal: 1012 Service Restart / 1013 Try
-        // Again Later mean the server is coming back, so redial instead of
-        // stranding the pane on "[session ended]" (#95951).
-        scheduleReconnect(ev.code);
-        return;
-      }
-      // Normal/clean exit: the agent process ended (e.g. the user typed
-      // `/exit`, or started a new session). NS-504: surface an explicit
-      // restart affordance instead of leaving a dead terminal that only a
-      // full page refresh could recover.
-      term.write(`\r\n\x1b[90m${PTY_SESSION_ENDED_TERMINAL_LINE}\x1b[0m\r\n`);
-      setEndedReason("exited");
-      setPtyState("ended");
-    };
+      };
 
-    // Keystrokes → PTY.
-    //
-    // IMPORTANT:
-    // The embedded web chat has occasionally surfaced stray letters/digits
-    // in the input line after a turn completes. The most likely culprit is
-    // browser-side terminal control traffic being forwarded back into the
-    // PTY as if it were user text. SGR mouse tracking is the highest-risk
-    // path here: xterm.js emits raw CSI reports (`\x1b[<...`) that look like
-    // ordinary bytes to the backend.
-    //
-    // For the browser embed we prefer input stability over terminal-style
-    // mouse reporting, so we drop SGR mouse reports entirely instead of
-    // forwarding them into Hermes. Keyboard input, paste, and resize still
-    // behave normally.
-    const forwardPtyData = (data: string, useMobileReplacement = true) => {
-        // Mouse reports (scroll wheel etc.) are not typed input — swallow
-        // them before the blocked-input check so scrolling a disconnected
-        // terminal doesn't trip the "reconnecting" notice.
+      const forwardPtyData = (data: string, useMobileReplacement = true) => {
         if (SGR_MOUSE_RE.test(data)) {
           return;
         }
@@ -1511,16 +1479,11 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         }
         ws.send(normalized.data);
       };
-      // The deferred composition fallback is already committed text, so it
-      // must not consume the mobile replacement window intended for xterm's
-      // normal onData path.
       sendComposedText = (data) => forwardPtyData(data, false);
       onDataDisposable = term.onData((data) => {
         if (!SGR_MOUSE_RE.test(data)) {
           compositionForwarder.noteTerminalData(data);
         }
-        // A mobile IME can re-emit just-committed composition text through
-        // onData; only the part that is not an echo of that commit is real.
         const unechoed = compositionForwarder.filterTerminalData(data);
         if (unechoed) {
           forwardPtyData(unechoed);
@@ -1531,13 +1494,12 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(`\x1b[RESIZE:${cols};${rows}]`);
         }
+        scheduleOverlaySync();
       });
 
-      // Release the stick-to-bottom pin the moment the user scrolls up, so
-      // we only auto-follow during the resume replay — not their manual
-      // review of the backlog (#59591).
       onScrollDisposable = term.onScroll(() => {
         stickToBottomRef.current = isViewportPinnedToBottom(term.buffer.active);
+        scheduleOverlaySync();
       });
     })();
 
@@ -1547,9 +1509,19 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       unmounting = true;
       imageUploadDisposed = true;
       syncMetricsRef.current = null;
+      syncPathOverlaysRef.current = null;
       clearEraseSuppressionTimer();
       clearResumeLoadingTimers();
       setResumeHydrating(false);
+      if (overlayRaf) cancelAnimationFrame(overlayRaf);
+      if (pathScanTimer) {
+        clearTimeout(pathScanTimer);
+        pathScanTimer = null;
+      }
+      viewportEl?.removeEventListener("scroll", scheduleOverlaySync);
+      renderOverlayDisposable.dispose();
+      pathScanDisposable.dispose();
+      setInlinePathOverlays([]);
       onDataDisposable?.dispose();
       onResizeDisposable?.dispose();
       onScrollDisposable?.dispose();
@@ -1576,17 +1548,9 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       clearKeepaliveTimer();
       ticketSuperseded = true;
       connectInFlightRef.current = false;
-      // Phase 5.3: ``ws`` is local to the IIFE that opens it (the gated-mode
-      // ticket fetch makes the open async). The cleanup runs at the outer
-      // effect's top level so it can't reach into that scope — close via
-      // the ref instead. ``?.`` covers the race where unmount fires before
-      // the ticket fetch resolves and ``wsRef.current`` was never assigned.
       wsRef.current?.close();
       wsRef.current = null;
       host.removeEventListener("keydown", _imeCompositionGuard, true);
-      // Every reconnect rebuilds this terminal; the WebGL addon leaves its GL
-      // context alive on dispose, so a reconnect storm hits the browser's
-      // context cap and blanks the live terminal (#111909).
       loseWebglContexts(host);
       term.dispose();
       termRef.current = null;
@@ -1609,27 +1573,13 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     reconnectNonce,
   ]);
 
-  // NS-434 follow-up: attach the visualViewport keyboard-inset listeners
-  // ONLY while the chat tab is actually visible. ChatPage stays mounted
-  // (display:none) on every other dashboard route, so unconditional
-  // listeners made the composer reveal (`window.scrollBy`) fire whenever a
-  // soft keyboard opened on Settings/Sessions/etc., fighting iOS Safari's
-  // own scroll-into-view for the focused input there. The handlers read
-  // through refs populated by the main PTY effect, so attach/detach here is
-  // independent of that effect's lifecycle (and a no-op before the terminal
-  // exists). On deactivation we also clear any applied inset padding so a
-  // keyboard left open during navigation can't leave the hidden terminal
-  // wrapper padded with a stale value.
   useEffect(() => {
     if (!isActive || typeof window === "undefined") return;
     const vv = window.visualViewport;
     if (!vv) return;
     const onViewportChange = () => keyboardInsetSyncRef.current?.();
     vv.addEventListener("resize", onViewportChange);
-    // offsetTop changes (keyboard-driven visual scroll on iOS) arrive as
-    // vv `scroll` events, not `resize`.
     vv.addEventListener("scroll", onViewportChange);
-    // Catch up on any geometry change that happened while hidden.
     onViewportChange();
     return () => {
       vv.removeEventListener("resize", onViewportChange);
@@ -1638,22 +1588,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     };
   }, [isActive]);
 
-  // When the user returns to the chat tab (isActive: false → true), the
-  // terminal host just transitioned from display:none to display:flex.
-  // ResizeObserver won't fire on that kind of style-driven box change —
-  // xterm thinks its grid is still whatever it was when the tab was
-  // hidden (or 0×0, if it was hidden before first fit).  Force a refit
-  // after two animation frames so layout has committed.
-  //
-  // Focus handling: we only steal focus back into the terminal when
-  // nothing else inside ChatPage was holding it (typically the first
-  // activation after mount, where document.activeElement is <body>; or
-  // a return after the user had been typing in the terminal, where
-  // focus was already on the xterm textarea before the tab got hidden
-  // and has since fallen back to <body>).  If the user had clicked
-  // into the sidebar (model picker, tool-call entry) before switching
-  // tabs, we must not yank focus away from wherever they left it when
-  // they come back — that's a surprise and an a11y foot-gun.
   useEffect(() => {
     if (!isActive) return;
     let raf1 = 0;
@@ -1663,6 +1597,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       raf2 = requestAnimationFrame(() => {
         raf2 = 0;
         syncMetricsRef.current?.();
+        syncPathOverlaysRef.current?.();
         const active = typeof document !== "undefined"
           ? document.activeElement
           : null;
@@ -1677,11 +1612,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     };
   }, [isActive]);
 
-  // Returning from another OS app (alt-tab to copy text, then back) lands
-  // browser focus on <body>, not on the xterm textarea, so the next Ctrl+V
-  // goes nowhere. Pull focus back into the terminal under the same
-  // ownership rule as tab activation above. This listener must not touch
-  // the PTY connection — the resume/reconnect path is separate.
   useEffect(() => {
     if (!isActive || typeof window === "undefined") return;
     const onWindowFocus = () => {
@@ -1745,29 +1675,12 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     };
   }, [isActive, maybeReconnectOnPageResume]);
 
-  // Keep the live xterm theme in sync when the active theme's terminal
-  // colors change (e.g. user switches to a custom YAML theme mid-session).
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
     term.options.theme = terminalTheme;
   }, [terminalTheme]);
 
-  // Layout:
-  //   outer flex column — sits inside the dashboard's content area
-  //   row split — terminal pane (flex-1) + sidebar (fixed width, lg+)
-  //   terminal wrapper — rounded, dark, padded — the "terminal window"
-  //   floating copy button — bottom-right corner, transparent with a
-  //     subtle border; stays out of the way until hovered.  Sends
-  //     `/copy\n` to Ink, which emits OSC 52 → our clipboard handler.
-  //   sidebar — ChatSidebar opens its own JSON-RPC sidecar; renders
-  //     model badge, tool-call list, model picker. Best-effort: if the
-  //     sidecar fails to connect the terminal pane keeps working.
-  //
-  // Mobile model/tools sheet is portaled to `document.body` so it stacks
-  // above the app sidebar (`z-50`) and mobile chrome (`z-40`).  The main
-  // dashboard column uses `relative z-2`, which traps `position:fixed`
-  // descendants below those layers (see Toast.tsx).
   const reconnectBanner =
     ptyState === "reconnecting" ? PTY_RECONNECTING_BANNER : null;
   const visibleBanner = banner ?? reconnectBanner;
@@ -1887,133 +1800,225 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       )}
 
       <div className="flex min-h-0 flex-1 flex-col gap-2 lg:flex-row lg:gap-3">
-        <div
-          ref={termWrapRef}
-          className={cn(
-            "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg",
-            "p-2 sm:p-3",
-          )}
-          style={{
-            backgroundColor: terminalBg,
-            boxShadow: "0 8px 32px rgba(0, 0, 0, 0.4)",
-          }}
-        >
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
           <div
-            ref={hostRef}
-            role="region"
-            aria-label="Chat terminal"
-            className="hermes-chat-xterm-host min-h-0 min-w-0 flex-1"
-          />
+            ref={termWrapRef}
+            className={cn(
+              "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg",
+              "p-2 sm:p-3",
+            )}
+            style={{
+              backgroundColor: terminalBg,
+              boxShadow: "0 8px 32px rgba(0, 0, 0, 0.4)",
+            }}
+          >
+            <div
+              ref={hostRef}
+              role="region"
+              aria-label="Chat terminal"
+              className="hermes-chat-xterm-host min-h-0 min-w-0 flex-1"
+            />
 
-          {showReconnectOverlay && (
-            <div className="absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-auto sm:right-3 sm:justify-end">
-              <div className="flex max-w-[min(28rem,calc(100vw-3rem))] flex-col items-start gap-2 border border-warning/60 bg-black/80 px-3 py-2 text-xs text-warning shadow-lg">
-                <div className="tracking-wide">
-                  {ptyState === "reconnecting"
-                    ? "Chat is reconnecting."
-                    : reconnectGaveUp
-                      ? PTY_GAVE_UP_BANNER.text
-                      : "Chat disconnected."}
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    outlined
-                    onClick={reconnectPty}
-                    prefix={<RotateCcw className="h-4 w-4" />}
-                    aria-label="Reconnect chat"
-                  >
-                    Reconnect now
-                  </Button>
-                  {ptyState === "closed" && reconnectGaveUp && (
+            {/* Always-visible inline Download (+ Eye for .kicad_pcb) buttons beside each path */}
+            {inlinePathOverlays.length > 0 && (
+              <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
+                {inlinePathOverlays.map((item) => {
+                  const isPcb = isKicadPcbPath(item.path);
+                  const isBusy = downloadingPath === item.path;
+                  return (
+                    <div
+                      key={item.key}
+                      style={{ left: `${item.x}px`, top: `${item.y}px` }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      className="pointer-events-auto absolute flex items-center gap-0.5 rounded border border-white/25 bg-zinc-900/90 px-1 py-0.5 shadow-md backdrop-blur-sm"
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void downloadFilePath(item.path);
+                        }}
+                        disabled={isBusy}
+                        title={`Download ${item.path}`}
+                        aria-label={`Download ${getFileName(item.path)}`}
+                        className="inline-flex h-4 w-4 items-center justify-center rounded text-white/90 hover:bg-white/20 hover:text-white disabled:opacity-40"
+                      >
+                        <Download className="h-3 w-3" />
+                      </button>
+                      {isPcb && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openInBoardViewer(item.path);
+                          }}
+                          title={`Open ${getFileName(item.path)} in Board Viewer`}
+                          aria-label={`Open ${getFileName(item.path)} in Board Viewer`}
+                          className="inline-flex h-4 w-4 items-center justify-center rounded text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200"
+                        >
+                          <Eye className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {showReconnectOverlay && (
+              <div className="absolute inset-x-3 top-3 z-20 flex justify-center sm:inset-x-auto sm:right-3 sm:justify-end">
+                <div className="flex max-w-[min(28rem,calc(100vw-3rem))] flex-col items-start gap-2 border border-warning/60 bg-black/80 px-3 py-2 text-xs text-warning shadow-lg">
+                  <div className="tracking-wide">
+                    {ptyState === "reconnecting"
+                      ? "Chat is reconnecting."
+                      : reconnectGaveUp
+                        ? PTY_GAVE_UP_BANNER.text
+                        : "Chat disconnected."}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
                     <Button
                       size="sm"
-                      ghost
-                      onClick={() => navigate("/system")}
-                      aria-label="Check server status"
+                      outlined
+                      onClick={reconnectPty}
+                      prefix={<RotateCcw className="h-4 w-4" />}
+                      aria-label="Reconnect chat"
                     >
-                      Check server status
+                      Reconnect now
+                    </Button>
+                    {ptyState === "closed" && reconnectGaveUp && (
+                      <Button
+                        size="sm"
+                        ghost
+                        onClick={() => navigate("/system")}
+                        aria-label="Check server status"
+                      >
+                        Check server status
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showResumeLoadingOverlay && (
+              <div
+                className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
+                role="status"
+                aria-live="polite"
+                aria-label={PTY_RESUME_LOADING_MESSAGE}
+              >
+                <div className="max-w-[min(28rem,calc(100vw-3rem))] border border-current/30 bg-black/80 px-4 py-3 text-center text-xs tracking-wide text-white/85 shadow-lg">
+                  {PTY_RESUME_LOADING_MESSAGE}
+                </div>
+              </div>
+            )}
+
+            {ptyState === "ended" && (
+              <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/60">
+                <div className="max-w-[min(32rem,calc(100vw-3rem))] text-center text-sm tracking-wide text-white/80">
+                  {endedReason === "start-failed"
+                    ? PTY_START_FAILED_MESSAGE
+                    : PTY_SESSION_ENDED_MESSAGE}
+                </div>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button
+                    onClick={startFreshPty}
+                    prefix={<RotateCcw className="h-4 w-4" />}
+                    aria-label="Start a new chat session"
+                  >
+                    Start new session
+                  </Button>
+                  {endedReason === "exited" && (
+                    <Button
+                      outlined
+                      onClick={() => navigate("/logs")}
+                      aria-label="Open logs"
+                    >
+                      Open logs
                     </Button>
                   )}
                 </div>
               </div>
-            </div>
-          )}
+            )}
 
-          {showResumeLoadingOverlay && (
-            <div
-              className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center"
-              role="status"
-              aria-live="polite"
-              aria-label={PTY_RESUME_LOADING_MESSAGE}
-            >
-              <div className="max-w-[min(28rem,calc(100vw-3rem))] border border-current/30 bg-black/80 px-4 py-3 text-center text-xs tracking-wide text-white/85 shadow-lg">
-                {PTY_RESUME_LOADING_MESSAGE}
-              </div>
-            </div>
-          )}
+            <CopyLastButton
+              onClick={handleCopyLast}
+              copied={copyState === "copied"}
+              color={terminalFg}
+            />
 
-          {/* NS-504: the agent process exited (e.g. `/exit` or a new session).
-              Offer an in-place restart so the user never has to refresh the
-              whole page to get a working chat back. */}
-          {ptyState === "ended" && (
-            <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/60">
-              <div className="max-w-[min(32rem,calc(100vw-3rem))] text-center text-sm tracking-wide text-white/80">
-                {endedReason === "start-failed"
-                  ? PTY_START_FAILED_MESSAGE
-                  : PTY_SESSION_ENDED_MESSAGE}
-              </div>
-              <div className="flex flex-wrap justify-center gap-2">
-                <Button
-                  onClick={startFreshPty}
-                  prefix={<RotateCcw className="h-4 w-4" />}
-                  aria-label="Start a new chat session"
-                >
-                  Start new session
-                </Button>
-                {endedReason === "exited" && (
-                  <Button
-                    outlined
-                    onClick={() => navigate("/logs")}
-                    aria-label="Open logs"
-                  >
-                    Open logs
-                  </Button>
+            {chatPanelCollapsed && (
+              <Button
+                ghost
+                onClick={toggleChatPanel}
+                title="Show side panel (model + sessions)"
+                aria-label="Show chat side panel"
+                className={cn(
+                  "absolute z-10",
+                  "normal-case tracking-normal font-normal",
+                  "rounded border border-current/30",
+                  "bg-black/20",
+                  "opacity-70 hover:opacity-100 hover:border-current/60",
+                  "transition-opacity duration-150",
+                  "top-2 right-2 px-2 py-1 text-xs sm:top-3 sm:right-3",
                 )}
-              </div>
-            </div>
-          )}
-
-          <CopyLastButton
-            onClick={handleCopyLast}
-            copied={copyState === "copied"}
-            color={terminalFg}
-          />
-
-          {chatPanelCollapsed && (
-            <Button
-              ghost
-              onClick={toggleChatPanel}
-              title="Show side panel (model + sessions)"
-              aria-label="Show chat side panel"
-              className={cn(
-                "absolute z-10",
-                "normal-case tracking-normal font-normal",
-                "rounded border border-current/30",
-                "bg-black/20",
-                "opacity-70 hover:opacity-100 hover:border-current/60",
-                "transition-opacity duration-150",
-                "top-2 right-2 px-2 py-1 text-xs sm:top-3 sm:right-3",
-              )}
-              style={{ color: terminalFg }}
-            >
-              <span className="inline-flex items-center gap-1">
-                <PanelRight className="h-3 w-3 shrink-0" />
-                <span className="hidden min-[400px]:inline tracking-wide">
-                  panel
+                style={{ color: terminalFg }}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <PanelRight className="h-3 w-3 shrink-0" />
+                  <span className="hidden min-[400px]:inline tracking-wide">
+                    panel
+                  </span>
                 </span>
+              </Button>
+            )}
+          </div>
+
+          {/* Detected paths strip with Download (+ Eye for .kicad_pcb) beside each path */}
+          {detectedFiles.length > 0 && (
+            <div className="flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-y-auto rounded-lg border border-current/15 bg-background-base/80 px-2.5 py-1.5 text-xs">
+              <span className="mr-1 shrink-0 text-[11px] font-medium text-text-secondary">
+                Detected files:
               </span>
-            </Button>
+              {detectedFiles.map((filePath) => {
+                const isPcb = isKicadPcbPath(filePath);
+                const isBusy = downloadingPath === filePath;
+                return (
+                  <div
+                    key={filePath}
+                    className="inline-flex max-w-full items-center gap-1 rounded border border-current/15 bg-midground/5 px-2 py-0.5"
+                  >
+                    <span
+                      className="max-w-[220px] truncate font-mono text-[11px] text-midground"
+                      title={filePath}
+                    >
+                      {getFileName(filePath)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void downloadFilePath(filePath)}
+                      disabled={isBusy}
+                      title={`Download ${filePath}`}
+                      aria-label={`Download ${getFileName(filePath)}`}
+                      className="inline-flex items-center justify-center rounded p-0.5 text-text-secondary hover:bg-midground/10 hover:text-midground disabled:opacity-40"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </button>
+                    {isPcb && (
+                      <button
+                        type="button"
+                        onClick={() => openInBoardViewer(filePath)}
+                        title="Open in Board Viewer"
+                        aria-label={`Open ${getFileName(filePath)} in Board Viewer`}
+                        className="inline-flex items-center justify-center rounded p-0.5 text-emerald-500 hover:bg-emerald-500/15 hover:text-emerald-400"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 
@@ -2036,7 +2041,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
                 <X />
               </Button>
             </div>
-            {/* Model picker — keeps the rail thin. */}
             <div className="shrink-0">
               <ChatSidebar
                 channel={channel}
@@ -2046,7 +2050,6 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
               />
             </div>
 
-            {/* Session switcher fills the remaining height below the model box. */}
             <div className="min-h-0 flex-1 overflow-hidden">
               <ChatSessionList
                 activeSessionId={resumeParam}

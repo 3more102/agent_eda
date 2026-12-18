@@ -69,8 +69,18 @@ test("launches the bundled Python dashboard on an OS-assigned loopback port", as
     "--port",
     "0",
     "--no-open",
+    "--isolated",
+    "--skip-build",
   ]);
   assert.equal(spawnArgs[2].env.HERMES_RUNTIME_DIR, path.join(payload.payload, "tools"));
+  assert.equal(
+    spawnArgs[2].env.HERMES_WEB_DIST,
+    path.join(payload.payload, "source", "hermes_cli", "web_dist"),
+  );
+  assert.equal(
+    spawnArgs[2].env.PYTHONPYCACHEPREFIX,
+    path.join(payload.root, "pycache"),
+  );
   assert.equal(
     spawnArgs[2].env.PYTHONPATH,
     [
