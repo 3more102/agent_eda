@@ -41,7 +41,7 @@ import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { usePageHeader } from "@/contexts/usePageHeader";
 import { useProfileScope } from "@/contexts/useProfileScope";
 import { api } from "@/lib/api";
-import { buildBoardViewerTarget, isKicadPcbPath } from "@/lib/kicad-pcb";
+import { buildViewableViewerTarget, getViewableViewerName, isViewableFilePath } from "@/lib/kicad-pcb";
 import type { ManagedFileEntry, ManagedFilesResponse } from "@/lib/api";
 import { PluginSlot } from "@/plugins";
 import { errorMessage } from "@/lib/api-error";
@@ -265,9 +265,9 @@ export default function FilesPage() {
     }
   };
 
-  const openInBoardViewer = (entry: ManagedFileEntry) => {
+  const openInKicadViewer = (entry: ManagedFileEntry) => {
     if (entry.is_directory || entry.broken_link) return;
-    const target = buildBoardViewerTarget(entry.path, {
+    const target = buildViewableViewerTarget(entry.path, {
       profile: profile || undefined,
     });
     navigate(target.url, { state: target.state });
@@ -501,15 +501,15 @@ export default function FilesPage() {
                     </Button>
                   ) : (
                     <>
-                      {isKicadPcbPath(entry.name) && (
+                      {isViewableFilePath(entry.name) && (
                         <Button
                           ghost
                           size="icon"
                           type="button"
-                          onClick={() => openInBoardViewer(entry)}
+                          onClick={() => openInKicadViewer(entry)}
                           disabled={entry.broken_link}
-                          title={`Open ${entry.name} in Board Viewer`}
-                          aria-label={`Open ${entry.name} in Board Viewer`}
+                          title={`Open ${entry.name} in ${getViewableViewerName(entry.name)}`}
+                          aria-label={`Open ${entry.name} in ${getViewableViewerName(entry.name)}`}
                           className="text-emerald-600 hover:text-emerald-500 dark:text-emerald-400 dark:hover:text-emerald-300"
                         >
                           <Eye />

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 // A node_modules that is a mount point (a container volume) cannot be renamed, nor moved to a
 // .cache on another filesystem. Fault exactly the renames of the trees a test names.
@@ -24,8 +24,12 @@ vi.mock('node:fs', async importOriginal => {
 const { pnpmCommand, prepareNodeDependencies } = await import('../scripts/build/node-deps.mjs')
 
 const roots = []
+beforeEach(() => {
+  vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out')
+})
 afterEach(() => {
   faults.clear()
+  vi.restoreAllMocks()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -79,5 +83,35 @@ test('a previous set that cannot be deleted after a successful install is left f
   expect(createRequire(join(source, 'web/package.json'))('web-only')).toBe('web-only')
   faults.clear()
   prepareNodeDependencies({ ...options, install: false })
+  expect(readdirSync(join(source, '.cache'))).toEqual([])
+}, 30000)
+
+// Windows reports an open handle inside node_modules (IDE watcher, language server) as EPERM/EBUSY.
+// Restore any earlier moved trees and run pnpm in place rather than gutting or aborting.
+test.runIf(process.platform === 'win32').each(['EPERM', 'EBUSY'])('on Windows a held tree (%s) restores earlier trees and installs in place', code => {
+  const { source, env } = fixture()
+  const options = { source, workspaces: ['web'], reuse: true, env }
+  prepareNodeDependencies(options)
+  writeFileSync(join(source, 'node_modules/.hermes-node-deps'), 'stale\n')
+  writeFileSync(join(source, 'web/node_modules/open-handle-sentinel'), '')
+  faults.set(join(source, 'web/node_modules'), code)
+  prepareNodeDependencies(options)
+  expect(existsSync(join(source, 'web/node_modules/open-handle-sentinel'))).toBe(true)
+  expect(createRequire(join(source, 'web/package.json'))('web-only')).toBe('web-only')
+  faults.clear()
+  prepareNodeDependencies({ ...options, install: false })
+  expect(readdirSync(join(source, '.cache'))).toEqual([])
+}, 30000)
+
+test.runIf(process.platform === 'win32')('a failed Windows in-place install clears stale receipts without deleting node_modules', () => {
+  const { source, env } = fixture()
+  const options = { source, workspaces: ['web'], reuse: true, env }
+  prepareNodeDependencies(options)
+  writeFileSync(join(source, 'node_modules/kept-marker'), '')
+  json(join(source, 'package.json'), { name: 'fixture', private: true, scripts: { postinstall: 'node -e "process.exit(1)"' } })
+  faults.set(join(source, 'node_modules'), 'EPERM')
+  expect(() => prepareNodeDependencies(options)).toThrow()
+  expect(existsSync(join(source, 'node_modules/.hermes-node-deps'))).toBe(false)
+  expect(existsSync(join(source, 'node_modules/kept-marker'))).toBe(true)
   expect(readdirSync(join(source, '.cache'))).toEqual([])
 }, 30000)

@@ -150,6 +150,10 @@ describe("BrowserChatPage", () => {
   it("creates a session, submits a prompt, and renders the streamed reply", async () => {
     await renderAt("/chat");
 
+    const headerLogo = container.querySelector('header img[src="/logoeda.png"]');
+    expect(headerLogo).toBeTruthy();
+    expect(container.querySelector("header")?.textContent).not.toContain("☤");
+
     const suggestion = Array.from(container.querySelectorAll("button")).find((button) =>
       button.textContent?.includes("Help me understand this project"),
     );

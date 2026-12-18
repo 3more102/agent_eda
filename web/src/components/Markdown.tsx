@@ -2,8 +2,8 @@ import { Fragment, useMemo, type ReactNode } from "react";
 import { BoardViewerIconButton, KicadPcbText } from "@/components/BoardViewerIconButton";
 import {
   decodeFileUriToPath,
-  extractStandaloneKicadPcbPath,
-  isKicadPcbPath,
+  extractStandaloneViewableFilePath,
+  isViewableFilePath,
   type BoardViewerTargetOptions,
 } from "@/lib/kicad-pcb";
 
@@ -346,7 +346,7 @@ function InlineContent({
               />
             );
           case "code": {
-            const standalonePath = extractStandaloneKicadPcbPath(node.content);
+            const standalonePath = extractStandaloneViewableFilePath(node.content);
             if (standalonePath) {
               return (
                 <span key={i} className="inline-flex items-center gap-1 align-baseline">
@@ -401,9 +401,9 @@ function InlineContent({
             // (javascript:, data:, vbscript:) are dropped to plain text so a
             // crafted link in agent/message content can't execute on click.
             const href = node.href.trim();
-            const pcbHrefPath = isKicadPcbPath(href)
+            const pcbHrefPath = isViewableFilePath(href)
               ? decodeFileUriToPath(href)
-              : extractStandaloneKicadPcbPath(node.text);
+              : extractStandaloneViewableFilePath(node.text);
 
             if (!/^(https?:|mailto:)/i.test(href)) {
               if (pcbHrefPath) {

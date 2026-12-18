@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 import { prepareElectronRuntime } from './electron-runtime.mjs'
+import { heldCodes, retryHeld } from './frontend-common.mjs'
 import { JOB_SIGNALS, lockCheckout } from './node-deps-lock.mjs'
 import { lockImporters } from './pnpm-lock.mjs'
 
@@ -126,7 +127,7 @@ function previousTrees(source, check) {
   // Every step that changes the trees first checks that this run still holds the lock.
   const discard = () => {
     check()
-    if (existsSync(aside)) renameSync(aside, join(cache, `node-deps-discard-${process.pid}-${Date.now()}`))
+    if (existsSync(aside)) retryHeld(() => renameSync(aside, join(cache, `node-deps-discard-${process.pid}-${Date.now()}`)))
     for (const name of existsSync(cache) ? readdirSync(cache) : []) {
       if (!name.startsWith('node-deps-discard-')) continue
       check()
@@ -152,7 +153,7 @@ function previousTrees(source, check) {
       check()
       rmSync(tree(project), { recursive: true, force: true, maxRetries: 3 })
       check()
-      renameSync(kept, tree(project))
+      retryHeld(() => renameSync(kept, tree(project)))
     }
     discard()
   }
@@ -168,16 +169,27 @@ function previousTrees(source, check) {
     // that every later run fails to parse.
     writeFileSync(`${record}.tmp`, JSON.stringify({ moved, absent: projects.filter(project => !moved.includes(project)) }))
     renameSync(`${record}.tmp`, record)
+    let activeTree = 'node_modules'
     try {
       for (const project of moved) {
         check()
         mkdirSync(join(aside, project), { recursive: true })
-        moveTree(tree(project), join(aside, project, 'node_modules'))
+        activeTree = tree(project)
+        moveTree(activeTree, join(aside, project, 'node_modules'))
       }
       check()
       writeFileSync(complete, '')
+      return true
     } catch (error) {
       if (error.code !== 'ENODEPSLOCK') restore()
+      // Windows refuses to rename a directory while another process (an IDE, language
+      // server, or file watcher) holds a handle inside it, throwing EPERM/EACCES/EBUSY.
+      // Deleting around open handles would gut the tree, so put back anything already moved
+      // and run pnpm in place.
+      if (process.platform === 'win32' && heldCodes.has(error.code)) {
+        console.warn(`node-deps: cannot move ${activeTree} aside (${error.code}); installing in place, so a failed install cannot restore previous trees`)
+        return false
+      }
       throw error
     }
   }
@@ -186,11 +198,11 @@ function previousTrees(source, check) {
 
 // A node_modules that is a mount point (a container volume) cannot be renamed (EBUSY),
 // nor one whose .cache is another filesystem (EXDEV): it is emptied in place, as before
-// #150031, and only that tree cannot come back. On Windows EBUSY is an open file; deleting
-// around it would gut the tree, so the move fails and the set is restored.
+// #150031, and only that tree cannot come back. On Windows held trees fall back to an
+// in-place pnpm install in moveAside rather than deleting around open handles.
 function moveTree(from, to) {
   try {
-    renameSync(from, to)
+    retryHeld(() => renameSync(from, to))
   } catch (error) {
     if (error.code !== 'EXDEV' && !(error.code === 'EBUSY' && process.platform !== 'win32')) throw error
     console.warn(`node-deps: cannot move ${from} aside (${error.code}); deleting it, so a failed install cannot restore it`)
@@ -289,7 +301,14 @@ export function prepareNodeDependencies({ source, workspaces, env = process.env,
     }
     if (!install) throw new Error('Workspace dependencies are stale or missing and lazy installs are disabled; run an explicit build/update')
     // The receipts live inside the trees, so they leave and return with them.
-    previous.moveAside(projects)
+    const movedAside = previous.moveAside(projects)
+    if (!movedAside) {
+      // Remove stale completion receipts before an in-place install so an interrupted
+      // or failed run cannot leave previous receipts looking valid for --reuse.
+      lock.check()
+      rmSync(receipt, { force: true })
+      rmSync(nativeReceipt, { force: true })
+    }
     try {
       console.log(`node-deps: installing workspace dependencies with pnpm (${selected.join(', ')})...`)
       lock.check()
@@ -302,8 +321,12 @@ export function prepareNodeDependencies({ source, workspaces, env = process.env,
     } catch (error) {
       // A run that lost the lock leaves the trees, and the set aside, to the run that holds it.
       if (error.code === 'ENODEPSLOCK') throw error
-      previous.restore()
-      console.error('node-deps: install failed; restored the previously installed dependencies')
+      if (movedAside) {
+        previous.restore()
+        console.error('node-deps: install failed; restored the previously installed dependencies')
+      } else {
+        console.error('node-deps: install failed')
+      }
       throw error
     }
     if (reuse) {
@@ -317,11 +340,13 @@ export function prepareNodeDependencies({ source, workspaces, env = process.env,
     }
     // The install succeeded: a set that cannot be deleted now (an antivirus or indexer handle on
     // Windows) is discarded by the next run's recovery instead of failing this one.
-    try {
-      previous.discard()
-    } catch (error) {
-      if (error.code === 'ENODEPSLOCK') throw error
-      console.warn(`node-deps: could not delete the previous dependencies yet (${error.code ?? error.message}); the next run removes them`)
+    if (movedAside) {
+      try {
+        previous.discard()
+      } catch (error) {
+        if (error.code === 'ENODEPSLOCK') throw error
+        console.warn(`node-deps: could not delete the previous dependencies yet (${error.code ?? error.message}); the next run removes them`)
+      }
     }
   } catch (error) {
     // A release that fails too (a leaked guard) must not hide why the run failed.

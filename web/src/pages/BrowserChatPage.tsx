@@ -23,9 +23,8 @@ import { GatewayClient, type ConnectionState } from "@/lib/gatewayClient";
 import { readStoredWorkspace, writeStoredWorkspace } from "@/lib/chat-workspaces";
 import { readChatPanelCollapsed, toggleChatPanelCollapsed } from "@/lib/chat-panel-collapsed";
 import {
-  buildBoardViewerTarget,
-  extractKicadPcbMatches,
-  getKicadPcbFileName,
+  buildViewableViewerTarget,
+  resolveViewablePathFromMessages,
   resolveWorkspaceRelativePath,
 } from "@/lib/kicad-pcb";
 import { PluginSlot } from "@/plugins";
@@ -488,29 +487,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
 
   const openInBoardViewer = useCallback(
     (filePath: string) => {
-      const trimmed = filePath.trim();
-      let candidatePath = trimmed;
-      if (!/[\\/]/.test(trimmed)) {
-        const targetName = getKicadPcbFileName(trimmed).toLowerCase();
-        const history = messagesRef.current;
-        for (let i = history.length - 1; i >= 0; i -= 1) {
-          const text = history[i]?.content;
-          if (!text) continue;
-          const matches = extractKicadPcbMatches(text);
-          const fullMatch = [...matches]
-            .reverse()
-            .find((m) => /[\\/]/.test(m.path) && getKicadPcbFileName(m.path).toLowerCase() === targetName);
-          if (fullMatch) {
-            candidatePath = fullMatch.path;
-            break;
-          }
-        }
-      }
+      const candidatePath = resolveViewablePathFromMessages(filePath, messagesRef.current);
       const sessionId = activeSessionRef.current?.storedId || resumeParam || undefined;
       const resolvedPath = sessionId
         ? candidatePath
         : resolveWorkspaceRelativePath(candidatePath, workspaceCwd);
-      const target = buildBoardViewerTarget(resolvedPath, {
+      const target = buildViewableViewerTarget(resolvedPath, {
         profile: profile || undefined,
         sessionId,
       });
@@ -572,9 +554,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
       <div className="flex min-h-0 flex-1 gap-3">
         <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background-base shadow-sm">
           <header className="flex shrink-0 items-center gap-3 border-b border-border/60 px-4 py-3 sm:px-6">
-            <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-lg text-primary">
-              <span aria-hidden>☤</span>
-            </div>
+            <img
+              src="/logoeda.png"
+              alt=""
+              aria-hidden="true"
+              className="h-9 w-9 shrink-0 rounded-xl bg-white p-1 object-contain"
+            />
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold text-foreground">
                 {sessionTitle || "Agent EDA"}

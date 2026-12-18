@@ -1,5 +1,9 @@
 import { app, BrowserWindow, dialog } from "electron";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { startBundledDashboard } from "./dashboard-backend.mjs";
+
+const windowIconPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "icon.ico");
 
 app.setName("Agent EDA");
 app.setAppUserModelId("com.agenteda.desktop");
@@ -18,6 +22,7 @@ async function createWindow(url) {
     minWidth: 900,
     minHeight: 640,
     title: "Agent EDA",
+    icon: windowIconPath,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,

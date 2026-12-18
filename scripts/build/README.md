@@ -80,7 +80,10 @@ npm installed. The previous trees are moved to `.cache/node-deps-previous` and d
 only once the install and the Electron preparation succeed; a failed install puts them
 back, and the run after a killed one recovers them. Both generations are on disk while
 pnpm runs. A tree that cannot be moved (a mount point, or a `.cache` on another
-filesystem) is deleted in place as before and cannot be restored. Runs in one checkout
+filesystem) is deleted in place as before and cannot be restored; on Windows,
+if a tree stays held open (`EPERM`/`EACCES`/`EBUSY`), already-moved trees are
+restored and `pnpm` updates the tree in place instead of deleting around open
+handles. Runs in one checkout
 are serialised by `.cache/node-deps.lock` (`node-deps-lock.mjs`, with its heartbeat,
 watcher and relay programs beside it). Its owner refreshes the lock's mtime every
 second (a failed refresh is retried on the next beat), and a lock that nobody has
