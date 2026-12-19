@@ -309,6 +309,22 @@ else
 fi
 
 # ============================================================================
+# Register Agent-EDA tool plugins + persona in the profile
+# ============================================================================
+
+echo -e "${CYAN}→${NC} Registering Agent-EDA tool plugins..."
+# The gateway discovers plugins only from the profile home's plugins folder
+# (~/.agent_eda/plugins), never from this checkout, so the adapters must be
+# copied into the profile. Best-effort: a failure prints the manual command
+# and setup continues.
+if ! "$boot_py" -m tools.install_tool_plugins; then
+    echo -e "${YELLOW}⚠${NC} Tool plugin registration failed; run 'python -m tools.install_tool_plugins' after setup." >&2
+fi
+if ! "$boot_py" -m tools.setup_eda_profile; then
+    echo -e "${YELLOW}⚠${NC} Profile persona setup failed; run 'python -m tools.setup_eda_profile' after setup." >&2
+fi
+
+# ============================================================================
 # Done
 # ============================================================================
 
