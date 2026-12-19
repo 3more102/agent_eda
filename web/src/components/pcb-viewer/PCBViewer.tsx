@@ -20,8 +20,8 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { Tabs, TabsContent } from '@/components/ui/tabs';
-import { authedFetch } from '@/lib/api';
-import { decodeFileUriToPath, getKicadPcbFileName, resolveWorkspaceRelativePath } from '@/lib/kicad-pcb';
+import { loadKicadTextFile, looksLikeHtml, type KicadViewerLocationState } from '@/lib/kicad-file-loader';
+import { getKicadPcbFileName } from '@/lib/kicad-pcb';
 
 import type {
   PCBData,
@@ -671,193 +671,6 @@ export function PCBViewerCore({
 // FULL PAGE COMPONENT WITH DOCUMENT / SI CSV TABS (BoardViewer Route)
 // ============================================================================
 
-interface BoardViewerLocationState {
-  filePath?: string;
-  fileName?: string;
-  workspaceCwd?: string;
-}
-
-type HermesWindow = Window & {
-  electronFS?: {
-    readFile?: (filePath: string) => Promise<string>;
-  };
-};
-
-function isRemoteUrl(filePath: string): boolean {
-  return /^(?:https?|blob|data):/i.test(filePath.trim());
-}
-
-function isAbsoluteFilesystemPath(filePath: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(filePath) || filePath.startsWith('/');
-}
-
-function isHtmlResponse(res: Response): boolean {
-  return (res.headers.get('content-type') || '').toLowerCase().includes('text/html');
-}
-
-function looksLikeHtml(text: string): boolean {
-  return /^\s*(?:<!doctype\s+html|<html[\s>])/i.test(text);
-}
-
-const PRIORITY_SEARCH_DIRS = new Set([
-  'desktop',
-  'documents',
-  'downloads',
-  'projects',
-  'project',
-  'pcb',
-  'kicad',
-  'output',
-  'out',
-  'work',
-  'workspace',
-  '.agent_eda',
-  '.hermes',
-]);
-
-async function fetchValidBoardText(
-  url: string,
-  fileLabelPath: string,
-): Promise<{ text: string } | { error: string; status: number }> {
-  const res = await authedFetch(url);
-  if (!res.ok) {
-    return { error: await formatDownloadError(res, fileLabelPath), status: res.status };
-  }
-  if (isHtmlResponse(res)) {
-    return {
-      error: `Received HTML instead of KiCad PCB data for ${getKicadPcbFileName(fileLabelPath)}`,
-      status: res.status,
-    };
-  }
-  const text = await res.text();
-  if (looksLikeHtml(text)) {
-    return {
-      error: `Received HTML instead of KiCad PCB data for ${getKicadPcbFileName(fileLabelPath)}`,
-      status: res.status,
-    };
-  }
-  return { text };
-}
-
-async function fetchFsDefaultCwd(profile: string | null): Promise<string | null> {
-  try {
-    const params = new URLSearchParams();
-    if (profile) params.set('profile', profile);
-    const suffix = params.toString() ? `?${params.toString()}` : '';
-    const res = await authedFetch(`/api/fs/default-cwd${suffix}`);
-    if (!res.ok || isHtmlResponse(res)) return null;
-    const data = (await res.json()) as { cwd?: unknown };
-    return typeof data.cwd === 'string' && data.cwd.trim() ? data.cwd.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-async function searchRelativePcbInDirs(
-  relativePath: string,
-  roots: string[],
-  profile: string | null,
-): Promise<string | null> {
-  const cleanRel = relativePath.replace(/^[.\\/]+/, '');
-  const targetSuffix = cleanRel.replace(/\\/g, '/').toLowerCase();
-  const targetFileName = getKicadPcbFileName(cleanRel).toLowerCase();
-  const stem = targetFileName.replace(/\.kicad_pcb$/i, '');
-  const stemTokens = stem.split(/[-_.\s]+/).filter((tok) => tok.length >= 2);
-
-  const visited = new Set<string>();
-  const queue: Array<{ dir: string; depth: number }> = [];
-  for (const root of roots) {
-    const trimmed = root.trim();
-    if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
-    if (!visited.has(key)) {
-      visited.add(key);
-      queue.push({ dir: trimmed, depth: 0 });
-    }
-  }
-
-  let checks = 0;
-  const maxChecks = 24;
-  const maxDepth = 2;
-
-  while (queue.length > 0 && checks < maxChecks) {
-    const current = queue.shift()!;
-    checks += 1;
-    try {
-      const params = new URLSearchParams({ path: current.dir });
-      if (profile) params.set('profile', profile);
-      const res = await authedFetch(`/api/fs/list?${params.toString()}`);
-      if (!res.ok || isHtmlResponse(res)) continue;
-      const data = (await res.json()) as {
-        entries?: Array<{ name?: string; path?: string; isDirectory?: boolean }>;
-      };
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-
-      for (const entry of entries) {
-        if (entry.isDirectory || !entry.path || !entry.name) continue;
-        const normalizedEntry = entry.path.replace(/\\/g, '/').toLowerCase();
-        if (
-          normalizedEntry.endsWith(`/${targetSuffix}`) ||
-          entry.name.toLowerCase() === targetFileName
-        ) {
-          return entry.path;
-        }
-      }
-
-      if (current.depth < maxDepth) {
-        const subdirs = entries.filter((entry) => entry.isDirectory && entry.path && entry.name);
-        subdirs.sort((a, b) => {
-          const an = (a.name || '').toLowerCase();
-          const bn = (b.name || '').toLowerCase();
-          const aScore =
-            (stem && an.includes(stem) ? 4 : 0) +
-            (stemTokens.some((t) => an.includes(t)) ? 2 : 0) +
-            (PRIORITY_SEARCH_DIRS.has(an) ? 1 : 0);
-          const bScore =
-            (stem && bn.includes(stem) ? 4 : 0) +
-            (stemTokens.some((t) => bn.includes(t)) ? 2 : 0) +
-            (PRIORITY_SEARCH_DIRS.has(bn) ? 1 : 0);
-          return bScore - aScore;
-        });
-        for (const sub of subdirs) {
-          const subPath = sub.path!;
-          const key = subPath.toLowerCase();
-          if (!visited.has(key)) {
-            visited.add(key);
-            queue.push({ dir: subPath, depth: current.depth + 1 });
-          }
-        }
-      }
-    } catch {
-      // Skip unreadable directories during fallback search.
-    }
-  }
-
-  return null;
-}
-
-async function formatDownloadError(res: Response, filePath: string): Promise<string> {
-  const fileLabel = getKicadPcbFileName(filePath);
-  try {
-    const bodyText = await res.text();
-    if (bodyText && !looksLikeHtml(bodyText)) {
-      try {
-        const parsed = JSON.parse(bodyText) as { detail?: unknown; message?: unknown; error?: unknown };
-        const detail = parsed.detail ?? parsed.message ?? parsed.error;
-        if (typeof detail === 'string' && detail.trim()) {
-          return `HTTP ${res.status} loading ${fileLabel}: ${detail.trim()}`;
-        }
-      } catch {
-        const snippet = bodyText.trim().slice(0, 120);
-        if (snippet) return `HTTP ${res.status} loading ${fileLabel}: ${snippet}`;
-      }
-    }
-  } catch {
-    // Ignore body read error and fall back to status only.
-  }
-  return `HTTP ${res.status} loading ${fileLabel}`;
-}
-
 export default function PCBViewer(): JSX.Element {
   const [token] = useState(localStorage.getItem('token'));
   const [datapaths, setDatapaths] = useState<string[]>([]);
@@ -875,185 +688,37 @@ export default function PCBViewer(): JSX.Element {
   const [searchParams] = useSearchParams();
   const { id } = useParams();
   const location = useLocation();
-  const routeState = (location.state as BoardViewerLocationState | null) ?? null;
+  const routeState = (location.state as KicadViewerLocationState | null) ?? null;
   const requestedProfile = searchParams.get('profile') || null;
   const requestedSessionId = searchParams.get('session_id') || null;
   const routeFileName = routeState?.fileName;
+  const workspaceCwd = routeState?.workspaceCwd ?? null;
 
   const loadBoardFromPath = useCallback(async (rawPath: string) => {
     setLoading(true);
     setCurrentFileContent(null);
     setError(null);
 
-    const localPath = decodeFileUriToPath(rawPath).trim();
-
     try {
-      let text = '';
-      const win = window as HermesWindow;
-
-      if (win.electronFS?.readFile && !isRemoteUrl(localPath)) {
-        text = await win.electronFS.readFile(localPath);
-      } else if (
-        import.meta.env.VITE_NODE_URL &&
-        !isAbsoluteFilesystemPath(localPath) &&
-        !localPath.startsWith('~') &&
-        !localPath.startsWith('\\\\')
-      ) {
-        const urlresponse = await axios.get(`${import.meta.env.VITE_NODE_URL}/downloadfile`, {
-          params: { file_path: localPath },
-          headers: { Authorization: `Bearer ${token}` }
-        });
-
-        if (typeof urlresponse.data === 'string' && (urlresponse.data.includes('(kicad_pcb') || urlresponse.data.includes('(kicad_board') || urlresponse.data.includes('(general'))) {
-          text = urlresponse.data;
-        } else if (urlresponse.data?.url) {
-          const res = await fetch(urlresponse.data.url);
-          if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to download file from signed URL`);
-          text = await res.text();
-        } else if (typeof urlresponse.data?.data === 'string') {
-          text = urlresponse.data.data;
-        } else {
-          throw new Error('Download response did not contain a valid URL or PCB file content');
-        }
-      } else if (!isRemoteUrl(localPath)) {
-        const candidates: Array<{ path: string; includeSession: boolean }> = [
-          { path: localPath, includeSession: Boolean(requestedSessionId) },
-        ];
-        if (requestedSessionId) {
-          candidates.push({ path: localPath, includeSession: false });
-        }
-        if (routeState?.workspaceCwd) {
-          const cwdResolved = resolveWorkspaceRelativePath(localPath, routeState.workspaceCwd);
-          if (cwdResolved && cwdResolved !== localPath) {
-            candidates.push({ path: cwdResolved, includeSession: false });
-          }
-        }
-
-        let loadedText: string | null = null;
-        let lastErrorMessage = `Failed to load ${getKicadPcbFileName(localPath)}`;
-
-        for (const candidate of candidates) {
-          const pcbParams = new URLSearchParams({ path: candidate.path });
-          if (requestedProfile) pcbParams.set('profile', requestedProfile);
-          if (candidate.includeSession && requestedSessionId) {
-            pcbParams.set('session_id', requestedSessionId);
-          }
-
-          const result = await fetchValidBoardText(
-            `/api/fs/download?${pcbParams.toString()}`,
-            candidate.path,
-          );
-          if ('text' in result) {
-            loadedText = result.text;
-            break;
-          }
-          lastErrorMessage = result.error;
-        }
-
-        const isRelativePath =
-          !isAbsoluteFilesystemPath(localPath) &&
-          !localPath.startsWith('~') &&
-          !localPath.startsWith('\\\\');
-
-        if (loadedText === null && isRelativePath) {
-          const managedParams = new URLSearchParams({ path: localPath });
-          if (requestedProfile) managedParams.set('profile', requestedProfile);
-          const managedResult = await fetchValidBoardText(
-            `/api/files/download?${managedParams.toString()}`,
-            localPath,
-          );
-          if ('text' in managedResult) {
-            loadedText = managedResult.text;
-          }
-        }
-
-        if (loadedText === null && isRelativePath) {
-          const defaultCwd = await fetchFsDefaultCwd(requestedProfile);
-          if (defaultCwd) {
-            const defaultCandidate = resolveWorkspaceRelativePath(localPath, defaultCwd);
-            if (defaultCandidate && defaultCandidate !== localPath) {
-              const params = new URLSearchParams({ path: defaultCandidate });
-              if (requestedProfile) params.set('profile', requestedProfile);
-              const res = await fetchValidBoardText(
-                `/api/fs/download?${params.toString()}`,
-                defaultCandidate,
-              );
-              if ('text' in res) {
-                loadedText = res.text;
-              }
-            }
-          }
-
-          if (loadedText === null) {
-            const searchRoots = [routeState?.workspaceCwd, defaultCwd].filter(
-              (v): v is string => Boolean(v && v.trim()),
-            );
-            const matchedPath = await searchRelativePcbInDirs(
-              localPath,
-              searchRoots,
-              requestedProfile,
-            );
-            if (matchedPath) {
-              const params = new URLSearchParams({ path: matchedPath });
-              if (requestedProfile) params.set('profile', requestedProfile);
-              const res = await fetchValidBoardText(
-                `/api/fs/download?${params.toString()}`,
-                matchedPath,
-              );
-              if ('text' in res) {
-                loadedText = res.text;
-              }
-            }
-          }
-        }
-
-        if (loadedText === null && import.meta.env.DEV) {
-          for (const candidate of candidates) {
-            const normalized = candidate.path.replace(/\\/g, '/');
-            if (!isAbsoluteFilesystemPath(normalized)) continue;
-            const fsUrl = normalized.startsWith('/') ? `/@fs${normalized}` : `/@fs/${normalized}`;
-            const fsResponse = await fetch(fsUrl);
-            if (fsResponse.ok && !isHtmlResponse(fsResponse)) {
-              const fsBody = await fsResponse.text();
-              if (!looksLikeHtml(fsBody)) {
-                loadedText = fsBody;
-                break;
-              }
-            }
-          }
-        }
-
-        if (loadedText === null) {
-          throw new Error(lastErrorMessage);
-        }
-        text = loadedText;
-      } else {
-        const res = await fetch(localPath);
-        if (!res.ok) throw new Error(`HTTP ${res.status} loading ${getKicadPcbFileName(localPath)}`);
-        text = await res.text();
-        if (looksLikeHtml(text)) {
-          throw new Error(`Received HTML instead of KiCad PCB data for ${getKicadPcbFileName(localPath)}`);
-        }
-      }
-
-      const cleanText = text.replace(/^\uFEFF/, '');
-      if (looksLikeHtml(cleanText)) {
-        throw new Error(`Received HTML instead of KiCad PCB data for ${getKicadPcbFileName(localPath)}`);
-      }
-      if (cleanText.trim()) {
-        setCurrentFileContent(cleanText);
-        setActiveFileName(routeFileName || getKicadPcbFileName(localPath));
-        setError(null);
-      } else {
-        throw new Error('Downloaded PCB file is empty');
-      }
+      const loaded = await loadKicadTextFile({
+        rawPath,
+        profile: requestedProfile,
+        sessionId: requestedSessionId,
+        workspaceCwd,
+        routeFileName,
+        token,
+        kindLabel: 'KiCad PCB',
+      });
+      setCurrentFileContent(loaded.content);
+      setActiveFileName(loaded.fileName);
+      setError(null);
     } catch (err: unknown) {
       console.error('Error fetching PCB path:', err);
       setError(err instanceof Error ? err.message : 'Failed to fetch PCB file');
     } finally {
       setLoading(false);
     }
-  }, [requestedProfile, requestedSessionId, routeFileName, routeState?.workspaceCwd, token]);
+  }, [requestedProfile, requestedSessionId, routeFileName, token, workspaceCwd]);
 
   const getOutput = async (docId: string) => {
     setLoading(true);

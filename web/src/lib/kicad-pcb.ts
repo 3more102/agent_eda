@@ -1,7 +1,11 @@
 /**
- * Helpers for detecting KiCad `.kicad_pcb` file paths in text/markdown and
- * building `/board-viewer` navigation targets.
+ * Helpers for detecting KiCad (`.kicad_pcb`, `.kicad_sch`) and image
+ * (`.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`) file paths in
+ * text/markdown and building viewer targets.
  */
+
+export type KicadFileKind = "pcb" | "sch";
+export type ViewableFileKind = KicadFileKind | "image";
 
 export interface KicadPcbMatch {
   path: string;
@@ -9,15 +13,43 @@ export interface KicadPcbMatch {
   end: number;
 }
 
+export interface KicadFileMatch extends KicadPcbMatch {
+  kind: KicadFileKind;
+}
+
+export interface ViewableFileMatch extends KicadPcbMatch {
+  kind: ViewableFileKind;
+}
+
 export interface BoardViewerTargetOptions {
   profile?: string;
   sessionId?: string;
 }
 
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+};
+
 const FILE_URI_RE = /^file:\/\//i;
 const HTTP_URL_BEFORE_RE = /(?:https?|wss?|ftp):\/\/[^\s"'`<>]*$/i;
-const KICAD_PCB_PATH_RE =
-  /(?:file:\/\/\/[^\s"'`<>|*?()[\]{}]+?\.kicad_pcb|[A-Za-z]:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+?\.kicad_pcb|\\\\[^\s"'`<>|*?()[\]{}\u2500-\u257F]+?\.kicad_pcb|(?:~[\\/]|\.{1,2}[\\/]|\/)[^\s"'`<>|*?()[\]{}\u2500-\u257F]+?\.kicad_pcb|[A-Za-z0-9_.-]+(?:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+)+?\.kicad_pcb|[A-Za-z0-9_][A-Za-z0-9_.-]*\.kicad_pcb)/gi;
+
+function createPathRegex(extPattern: string): RegExp {
+  const pathChar = String.raw`[^\s"'` + "`" + String.raw`<>|*?()[\]{}\u2500-\u257F]`;
+  const uriChar = String.raw`[^\s"'` + "`" + String.raw`<>|*?()[\]{}]`;
+  return new RegExp(
+    `(?:file:\\/\\/\\/${uriChar}+?\\.${extPattern}|[A-Za-z]:[\\\\/]${pathChar}+?\\.${extPattern}|\\\\\\\\${pathChar}+?\\.${extPattern}|(?:~[\\\\/]|\\.{1,2}[\\\\/]|\\/)${pathChar}+?\\.${extPattern}|[A-Za-z0-9_.-]+(?:[\\\\/]${pathChar}+)+?\\.${extPattern}|[A-Za-z0-9_][A-Za-z0-9_.-]*\\.${extPattern})`,
+    "gi",
+  );
+}
+
+const KICAD_FILE_PATH_RE = createPathRegex("kicad_(?:pcb|sch)");
+const VIEWABLE_FILE_PATH_RE = createPathRegex("(?:kicad_(?:pcb|sch)|svg|png|jpe?g|webp|gif|bmp)");
 
 export function decodeFileUriToPath(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -43,30 +75,107 @@ export function getKicadPcbFileName(filePath: string): string {
   return parts[parts.length - 1] || "board.kicad_pcb";
 }
 
-function hasValidKicadPcbStem(filePath: string): boolean {
-  const fileName = getKicadPcbFileName(filePath);
-  if (!/\.kicad_pcb$/i.test(fileName)) return false;
-  const stem = fileName.slice(0, -".kicad_pcb".length);
-  return stem.length > 0 && !/[*?<>|"'`\s]/.test(stem) && stem !== "." && stem !== "..";
+export function getKicadFileName(filePath: string, fallback = "board.kicad_pcb"): string {
+  const normalized = decodeFileUriToPath(filePath);
+  const parts = normalized.split(/[\\/]/);
+  return parts[parts.length - 1] || fallback;
+}
+
+export function getImageExtension(filePath: string): string | null {
+  const lower = decodeFileUriToPath(filePath).trim().toLowerCase();
+  for (const ext of Object.keys(IMAGE_MIME_BY_EXT)) {
+    if (lower.endsWith(ext)) return ext;
+  }
+  return null;
+}
+
+export function getImageMimeType(filePath: string): string | null {
+  const ext = getImageExtension(filePath);
+  return ext ? IMAGE_MIME_BY_EXT[ext] : null;
+}
+
+export function getKicadFileKind(filePath: string): KicadFileKind | null {
+  const lower = decodeFileUriToPath(filePath).trim().toLowerCase();
+  if (lower.endsWith(".kicad_pcb")) return "pcb";
+  if (lower.endsWith(".kicad_sch")) return "sch";
+  return null;
+}
+
+export function getViewableFileKind(filePath: string): ViewableFileKind | null {
+  const kicadKind = getKicadFileKind(filePath);
+  if (kicadKind) return kicadKind;
+  return getImageExtension(filePath) ? "image" : null;
+}
+
+export function getViewableViewerName(filePath: string): "Board Viewer" | "Schematic Viewer" | "Image Viewer" {
+  const kind = getViewableFileKind(filePath);
+  if (kind === "sch") return "Schematic Viewer";
+  if (kind === "image") return "Image Viewer";
+  return "Board Viewer";
+}
+
+function getKnownExtensionLength(fileName: string): { kind: ViewableFileKind; extLen: number } | null {
+  const kicadKind = getKicadFileKind(fileName);
+  if (kicadKind) {
+    return { kind: kicadKind, extLen: kicadKind === "pcb" ? ".kicad_pcb".length : ".kicad_sch".length };
+  }
+  const imageExt = getImageExtension(fileName);
+  if (imageExt) {
+    return { kind: "image", extLen: imageExt.length };
+  }
+  return null;
+}
+
+function hasValidViewableStem(filePath: string, requiredKind?: ViewableFileKind): boolean {
+  const fileName = getKicadFileName(filePath, "");
+  const info = getKnownExtensionLength(fileName);
+  if (!info || (requiredKind && info.kind !== requiredKind)) return false;
+  const stem = fileName.slice(0, -info.extLen);
+  return stem.trim().length > 0 && !/[*?<>|"'`\r\n]/.test(stem) && stem !== "." && stem !== "..";
+}
+
+function hasValidKicadStem(filePath: string, requiredKind?: KicadFileKind): boolean {
+  const kind = getKicadFileKind(getKicadFileName(filePath, ""));
+  if (!kind || (requiredKind && kind !== requiredKind)) return false;
+  return hasValidViewableStem(filePath, kind);
+}
+
+export function isImageFilePath(filePath: string): boolean {
+  const normalized = decodeFileUriToPath(filePath).trim();
+  if (!normalized || /[\r\n*?<>|]/.test(normalized)) return false;
+  return hasValidViewableStem(normalized, "image");
+}
+
+export function isViewableFilePath(filePath: string): boolean {
+  const normalized = decodeFileUriToPath(filePath).trim();
+  if (!normalized || /[\r\n*?<>|]/.test(normalized)) return false;
+  return hasValidViewableStem(normalized);
+}
+
+export function isKicadFilePath(filePath: string): boolean {
+  const normalized = decodeFileUriToPath(filePath).trim();
+  if (!normalized || /[\r\n*?<>|]/.test(normalized)) return false;
+  return hasValidKicadStem(normalized);
 }
 
 export function isKicadPcbPath(filePath: string): boolean {
   const normalized = decodeFileUriToPath(filePath).trim();
   if (!normalized || /[\r\n*?<>|]/.test(normalized)) return false;
-  return hasValidKicadPcbStem(normalized);
+  return hasValidKicadStem(normalized, "pcb");
 }
 
-/**
- * Extract `.kicad_pcb` file path occurrences from arbitrary text or code.
- * Ignores bare `.kicad_pcb` mentions, globs (`*.kicad_pcb`), HTTP URLs,
- * and longer suffixes like `.kicad_pcb.bak`.
- */
-export function extractKicadPcbMatches(text: string): KicadPcbMatch[] {
-  const results: KicadPcbMatch[] = [];
-  KICAD_PCB_PATH_RE.lastIndex = 0;
+export function isKicadSchPath(filePath: string): boolean {
+  const normalized = decodeFileUriToPath(filePath).trim();
+  if (!normalized || /[\r\n*?<>|]/.test(normalized)) return false;
+  return hasValidKicadStem(normalized, "sch");
+}
+
+function extractMatchesWithPattern(text: string, pattern: RegExp): ViewableFileMatch[] {
+  const results: ViewableFileMatch[] = [];
+  pattern.lastIndex = 0;
 
   let match: RegExpExecArray | null;
-  while ((match = KICAD_PCB_PATH_RE.exec(text)) !== null) {
+  while ((match = pattern.exec(text)) !== null) {
     const start = match.index;
     const raw = match[0];
     const end = start + raw.length;
@@ -83,22 +192,57 @@ export function extractKicadPcbMatches(text: string): KicadPcbMatch[] {
     }
 
     const decoded = decodeFileUriToPath(raw);
-    if (!hasValidKicadPcbStem(decoded)) {
+    const kind = getViewableFileKind(decoded);
+    if (!kind || !hasValidViewableStem(decoded, kind)) {
       continue;
     }
 
-    results.push({ path: decoded, start, end });
+    results.push({ kind, path: decoded, start, end });
   }
 
   return results;
 }
 
 /**
- * When an entire inline-code span represents a single `.kicad_pcb` path
- * (possibly containing spaces, e.g. `C:\My Projects\board.kicad_pcb`),
+ * Extract `.kicad_pcb` and `.kicad_sch` file path occurrences from arbitrary text or code.
+ * Ignores bare extensions, globs (`*.kicad_pcb`, `*.kicad_sch`), HTTP URLs,
+ * and longer suffixes like `.kicad_pcb.bak`.
+ */
+export function extractKicadFileMatches(text: string): KicadFileMatch[] {
+  return extractMatchesWithPattern(text, KICAD_FILE_PATH_RE).filter(
+    (m): m is KicadFileMatch => m.kind === "pcb" || m.kind === "sch",
+  );
+}
+
+/**
+ * Extract KiCad (`.kicad_pcb`, `.kicad_sch`) and image (`.svg`, `.png`, `.jpg`,
+ * `.jpeg`, `.webp`, `.gif`, `.bmp`) file path occurrences from text or code.
+ */
+export function extractViewableFileMatches(text: string): ViewableFileMatch[] {
+  return extractMatchesWithPattern(text, VIEWABLE_FILE_PATH_RE);
+}
+
+export function extractKicadPcbMatches(text: string): KicadPcbMatch[] {
+  return extractKicadFileMatches(text)
+    .filter((match) => match.kind === "pcb")
+    .map(({ path, start, end }) => ({ path, start, end }));
+}
+
+export function extractKicadSchMatches(text: string): KicadPcbMatch[] {
+  return extractKicadFileMatches(text)
+    .filter((match) => match.kind === "sch")
+    .map(({ path, start, end }) => ({ path, start, end }));
+}
+
+/**
+ * When an entire inline-code span represents a single `.kicad_pcb` or `.kicad_sch` path
+ * (possibly containing spaces, e.g. `C:\My Projects\board.kicad_sch`),
  * returns that path; otherwise returns `null`.
  */
-export function extractStandaloneKicadPcbPath(inlineCode: string): string | null {
+export function extractStandaloneViewableFilePath(
+  inlineCode: string,
+  requiredKind?: ViewableFileKind,
+): string | null {
   let candidate = inlineCode.trim();
   if (
     (candidate.startsWith('"') && candidate.endsWith('"')) ||
@@ -115,7 +259,7 @@ export function extractStandaloneKicadPcbPath(inlineCode: string): string | null
   }
 
   const decoded = decodeFileUriToPath(candidate);
-  if (!hasValidKicadPcbStem(decoded)) {
+  if (!hasValidViewableStem(decoded, requiredKind)) {
     return null;
   }
 
@@ -135,6 +279,25 @@ export function extractStandaloneKicadPcbPath(inlineCode: string): string | null
     decoded.startsWith("..\\");
 
   return startsLikePath ? decoded : null;
+}
+
+export function extractStandaloneKicadFilePath(
+  inlineCode: string,
+  requiredKind?: KicadFileKind,
+): string | null {
+  if (requiredKind) {
+    return extractStandaloneViewableFilePath(inlineCode, requiredKind);
+  }
+  const path = extractStandaloneViewableFilePath(inlineCode);
+  return path && getKicadFileKind(path) ? path : null;
+}
+
+export function extractStandaloneKicadPcbPath(inlineCode: string): string | null {
+  return extractStandaloneKicadFilePath(inlineCode, "pcb");
+}
+
+export function extractStandaloneKicadSchPath(inlineCode: string): string | null {
+  return extractStandaloneKicadFilePath(inlineCode, "sch");
 }
 
 export function isAbsoluteOrAnchoredPath(filePath: string): boolean {
@@ -160,15 +323,67 @@ export function resolveWorkspaceRelativePath(filePath: string, workspaceCwd?: st
   return `${trimmedBase}${sep}${cleanRel}`;
 }
 
-export function buildBoardViewerUrl(
+export function resolveViewablePathFromMessages(
+  filePath: string,
+  messages: ReadonlyArray<{ content?: string | null }>,
+): string {
+  const trimmed = filePath.trim();
+  if (/[\\/]/.test(trimmed)) return trimmed;
+
+  const targetName = getKicadFileName(trimmed, "").toLowerCase();
+  const targetKind = getViewableFileKind(trimmed);
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const text = messages[i]?.content;
+    if (!text) continue;
+    const matches = extractViewableFileMatches(text);
+    const fullMatch = [...matches]
+      .reverse()
+      .find(
+        (m) =>
+          /[\\/]/.test(m.path) &&
+          (!targetKind || m.kind === targetKind) &&
+          getKicadFileName(m.path, "").toLowerCase() === targetName,
+      );
+    if (fullMatch) {
+      return fullMatch.path;
+    }
+  }
+  return trimmed;
+}
+
+export function resolveKicadPathFromMessages(
+  filePath: string,
+  messages: ReadonlyArray<{ content?: string | null }>,
+): string {
+  return resolveViewablePathFromMessages(filePath, messages);
+}
+
+function buildRouteTarget(
+  routePath: string,
   filePath: string,
   options?: BoardViewerTargetOptions,
-): string {
+): {
+  url: string;
+  state: { filePath: string; fileName: string };
+} {
   const normalized = decodeFileUriToPath(filePath).trim();
   const params = new URLSearchParams({ path: normalized });
   if (options?.profile) params.set("profile", options.profile);
   if (options?.sessionId) params.set("session_id", options.sessionId);
-  return `/board-viewer?${params.toString()}`;
+  return {
+    url: `${routePath}?${params.toString()}`,
+    state: {
+      filePath: normalized,
+      fileName: getKicadFileName(normalized),
+    },
+  };
+}
+
+export function buildBoardViewerUrl(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): string {
+  return buildRouteTarget("/board-viewer", filePath, options).url;
 }
 
 export function buildBoardViewerTarget(
@@ -178,12 +393,76 @@ export function buildBoardViewerTarget(
   url: string;
   state: { filePath: string; fileName: string };
 } {
-  const normalized = decodeFileUriToPath(filePath).trim();
+  return buildRouteTarget("/board-viewer", filePath, options);
+}
+
+export function buildSchematicViewerUrl(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): string {
+  return buildRouteTarget("/schematic-viewer", filePath, options).url;
+}
+
+export function buildSchematicViewerTarget(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): {
+  url: string;
+  state: { filePath: string; fileName: string };
+} {
+  return buildRouteTarget("/schematic-viewer", filePath, options);
+}
+
+export function buildKicadViewerTarget(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): {
+  kind: KicadFileKind;
+  url: string;
+  state: { filePath: string; fileName: string };
+} {
+  const kind: KicadFileKind = getKicadFileKind(filePath) ?? "pcb";
+  const routePath = kind === "sch" ? "/schematic-viewer" : "/board-viewer";
   return {
-    url: buildBoardViewerUrl(normalized, options),
-    state: {
-      filePath: normalized,
-      fileName: getKicadPcbFileName(normalized),
-    },
+    kind,
+    ...buildRouteTarget(routePath, filePath, options),
+  };
+}
+
+export function buildImageViewerUrl(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): string {
+  return buildRouteTarget("/image-viewer", filePath, options).url;
+}
+
+export function buildImageViewerTarget(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): {
+  url: string;
+  state: { filePath: string; fileName: string };
+} {
+  return buildRouteTarget("/image-viewer", filePath, options);
+}
+
+export function buildViewableViewerTarget(
+  filePath: string,
+  options?: BoardViewerTargetOptions,
+): {
+  kind: ViewableFileKind;
+  url: string;
+  state: { filePath: string; fileName: string };
+} {
+  const kind: ViewableFileKind = getViewableFileKind(filePath) ?? "pcb";
+  const routePath =
+    kind === "sch"
+      ? "/schematic-viewer"
+      : kind === "image"
+        ? "/image-viewer"
+        : "/board-viewer";
+  return {
+    kind,
+    ...buildRouteTarget(routePath, filePath, options),
   };
 }

@@ -12,6 +12,15 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { useNavigate, useSearchParams } from "react-router";
 
+import {
+  ChatClarifyCard,
+  ChatClarifySettledCard,
+} from "@/components/ChatClarifyCard";
+import {
+  type ClarifyResponseEntry,
+  normalizeClarifyQuestions,
+  type PendingClarifyRequest,
+} from "@/lib/chat-clarify";
 import { ChatSessionList } from "@/components/ChatSessionList";
 import { ChatSidebar } from "@/components/ChatSidebar";
 import { Markdown } from "@/components/Markdown";
@@ -23,9 +32,8 @@ import { GatewayClient, type ConnectionState } from "@/lib/gatewayClient";
 import { readStoredWorkspace, writeStoredWorkspace } from "@/lib/chat-workspaces";
 import { readChatPanelCollapsed, toggleChatPanelCollapsed } from "@/lib/chat-panel-collapsed";
 import {
-  buildBoardViewerTarget,
-  extractKicadPcbMatches,
-  getKicadPcbFileName,
+  buildViewableViewerTarget,
+  resolveViewablePathFromMessages,
   resolveWorkspaceRelativePath,
 } from "@/lib/kicad-pcb";
 import { PluginSlot } from "@/plugins";
@@ -40,6 +48,10 @@ interface TranscriptRow {
 }
 
 interface ChatMessage {
+  clarify?: {
+    entries: ClarifyResponseEntry[];
+    outcome: "skipped" | "submitted";
+  };
   content: string;
   id: string;
   role: "assistant" | "user";
@@ -51,6 +63,7 @@ interface SessionResult {
   info?: { title?: string | null } | null;
   inflight?: { assistant?: string | null } | null;
   messages?: TranscriptRow[] | null;
+  prompts?: Array<Record<string, unknown>> | null;
   running?: boolean | null;
   session_id: string;
   stored_session_id?: string | null;
@@ -110,6 +123,22 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function dropClarifyById(
+  current: Record<string, PendingClarifyRequest>,
+  requestId: string,
+): Record<string, PendingClarifyRequest> {
+  const next: Record<string, PendingClarifyRequest> = {};
+  let changed = false;
+  for (const [sid, req] of Object.entries(current)) {
+    if (req.requestId === requestId) {
+      changed = true;
+    } else {
+      next[sid] = req;
+    }
+  }
+  return changed ? next : current;
+}
+
 export default function BrowserChatPage({ isActive = true }: { isActive?: boolean }) {
   const { t } = useI18n();
   const { setTitle } = usePageHeader();
@@ -129,6 +158,9 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
   const [error, setError] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [activeTarget, setActiveTarget] = useState<string | null>(null);
+  const [activeRuntimeId, setActiveRuntimeId] = useState<string | null>(null);
+  const [clarifyBySession, setClarifyBySession] = useState<Record<string, PendingClarifyRequest>>({});
+  const [clarifySubmittingId, setClarifySubmittingId] = useState<string | null>(null);
   const [workspaceByProfile, setWorkspaceByProfile] = useState<Record<string, string>>({});
   const workspaceScope = profile ?? "";
   const workspaceCwd = workspaceByProfile[workspaceScope] ?? readStoredWorkspace(profile);
@@ -165,6 +197,7 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
   const connected = readyConnectionKey === actualConnectionKey && connectionState === "open";
   const sessionReady = !resumeParam || activeTarget === currentTarget;
   const canSend = connected && !loadingHistory && sessionReady;
+  const activeClarify = activeRuntimeId ? (clarifyBySession[activeRuntimeId] ?? null) : null;
 
   const newMessageId = useCallback((role: ChatMessage["role"]) => {
     localMessageIdRef.current += 1;
@@ -185,6 +218,9 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
     activeSessionRef.current = null;
     loadedTargetRef.current = null;
     assistantMessageIdRef.current = null;
+    setActiveRuntimeId(null);
+    setClarifyBySession({});
+    setClarifySubmittingId(null);
     setMessages([]);
     setBusy(false);
     setSessionTitle(null);
@@ -206,10 +242,89 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
     const offState = client.onState((state) => {
       if (disposed) return;
       setConnectionState(state);
+      if (state === "closed" || state === "error") {
+        setClarifyBySession({});
+        setClarifySubmittingId(null);
+      }
     });
     const offError = client.on("error", (event) => {
       const message = recordOf(event.payload)?.message;
       if (!disposed && typeof message === "string") setError(message);
+    });
+    const offRequest = client.onRequest?.((request) => {
+      if (disposed || request.method !== "clarify") return false;
+      const params = recordOf(request.params);
+      const questions = normalizeClarifyQuestions(params?.questions);
+      if (questions.length === 0) {
+        request.fail(-32602, "Invalid clarify request payload");
+        return true;
+      }
+      const sid =
+        typeof params?.session_id === "string" && params.session_id
+          ? params.session_id
+          : (activeSessionRef.current?.runtimeId ?? "");
+      if (!sid) {
+        request.fail(-32602, "Missing clarify session_id");
+        return true;
+      }
+      const rawAnswers = recordOf(params?.answers);
+      const lockedAnswers = rawAnswers
+        ? Object.fromEntries(
+            Object.entries(rawAnswers).map(([key, value]) => [key, typeof value === "string" ? value : null]),
+          )
+        : undefined;
+      pinnedToBottomRef.current = true;
+      setClarifyBySession((current) => ({
+        ...current,
+        [sid]: {
+          lockedAnswers,
+          questions,
+          requestId: request.id,
+          respond: request.respond,
+          sessionId: sid,
+        },
+      }));
+      return true;
+    });
+    const offCancel = client.on("request.cancel", (event) => {
+      const canceledId = recordOf(event.payload)?.id;
+      if (typeof canceledId !== "string" || !canceledId) return;
+      setClarifyBySession((current) => dropClarifyById(current, canceledId));
+      setClarifySubmittingId((current) => (current === canceledId ? null : current));
+    });
+    const offClarifyEvent = client.on("clarify.request", (event) => {
+      if (disposed) return;
+      const payload = recordOf(event.payload);
+      const sid = event.session_id || activeSessionRef.current?.runtimeId || "";
+      const promptId = typeof payload?.prompt_id === "string" ? payload.prompt_id : "";
+      const question = typeof payload?.question === "string" ? payload.question.trim() : "";
+      const generation = typeof payload?.execution_generation === "number" ? payload.execution_generation : 0;
+      if (!sid || !promptId || !question) return;
+      const rawChoices = Array.isArray(payload?.choices)
+        ? payload.choices.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+        : [];
+      const choices = rawChoices.length > 0 ? rawChoices : null;
+      pinnedToBottomRef.current = true;
+      setClarifyBySession((current) => ({
+        ...current,
+        [sid]: {
+          promptCard: { executionGeneration: generation, promptId },
+          questions: [{
+            choices,
+            multiSelect: payload?.multi_select === true && choices !== null,
+            qid: promptId,
+            question,
+          }],
+          requestId: promptId,
+          sessionId: sid,
+        },
+      }));
+    });
+    const offClarifySettled = client.on("clarify.settled", (event) => {
+      const settledId = recordOf(event.payload)?.prompt_id;
+      if (typeof settledId !== "string" || !settledId) return;
+      setClarifyBySession((current) => dropClarifyById(current, settledId));
+      setClarifySubmittingId((current) => (current === settledId ? null : current));
     });
     const offDelta = client.on("message.delta", (event) => {
       if (event.session_id !== activeSessionRef.current?.runtimeId) return;
@@ -263,6 +378,15 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
 
       const messageError = payload?.error ?? payload?.failure_reason;
       if (typeof messageError === "string" && messageError) setError(messageError);
+      const sid = event.session_id;
+      if (sid) {
+        setClarifyBySession((current) => {
+          if (!(sid in current)) return current;
+          const next = { ...current };
+          delete next[sid];
+          return next;
+        });
+      }
       setBusy(false);
       assistantMessageIdRef.current = null;
     });
@@ -298,6 +422,10 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
       disposed = true;
       offState();
       offError();
+      offRequest?.();
+      offCancel();
+      offClarifyEvent();
+      offClarifySettled();
       offDelta();
       offComplete();
       offSessionInfo();
@@ -336,6 +464,7 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
           runtimeId: result.session_id,
           storedId,
         };
+        setActiveRuntimeId(result.session_id);
         loadedTargetRef.current = currentTarget;
         setActiveTarget(currentTarget);
         setSessionTitle(result.info?.title ?? null);
@@ -353,6 +482,33 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
         }
         setMessages(restored);
         setBusy(Boolean(result.running));
+        const pendingClarifyPrompt = (result.prompts ?? []).find(
+          (item) => item?.kind === "clarify" && typeof item.prompt_id === "string" && typeof item.question === "string",
+        );
+        if (pendingClarifyPrompt) {
+          const promptId = String(pendingClarifyPrompt.prompt_id);
+          const generation = typeof pendingClarifyPrompt.execution_generation === "number"
+            ? pendingClarifyPrompt.execution_generation
+            : 0;
+          const rawChoices = Array.isArray(pendingClarifyPrompt.choices)
+            ? pendingClarifyPrompt.choices.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+            : [];
+          const choices = rawChoices.length > 0 ? rawChoices : null;
+          setClarifyBySession((current) => ({
+            ...current,
+            [result.session_id]: {
+              promptCard: { executionGeneration: generation, promptId },
+              questions: [{
+                choices,
+                multiSelect: pendingClarifyPrompt.multi_select === true && choices !== null,
+                qid: promptId,
+                question: String(pendingClarifyPrompt.question).trim(),
+              }],
+              requestId: promptId,
+              sessionId: result.session_id,
+            },
+          }));
+        }
       })
       .catch((reason: unknown) => {
         if (!cancelled && requestIdRef.current === requestId) {
@@ -379,13 +535,14 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
     const element = scrollRef.current;
     if (!element || !pinnedToBottomRef.current) return;
     element.scrollTop = element.scrollHeight;
-  }, [messages, loadingHistory]);
+  }, [messages, loadingHistory, activeClarify]);
 
   const startNewChat = useCallback(() => {
     requestIdRef.current += 1;
     activeSessionRef.current = null;
     loadedTargetRef.current = null;
     assistantMessageIdRef.current = null;
+    setActiveRuntimeId(null);
     setMessages([]);
     setBusy(false);
     setError(null);
@@ -430,6 +587,7 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
         const storedId = created.stored_session_id || created.session_id;
         active = { profile, runtimeId: created.session_id, storedId };
         activeSessionRef.current = active;
+        setActiveRuntimeId(created.session_id);
         const target = `${actualConnectionKey}\0${storedId}`;
         loadedTargetRef.current = target;
         setActiveTarget(target);
@@ -441,7 +599,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
         }, { replace: true });
       }
 
+      await client.waitForReady?.();
       await client.request("prompt.submit", {
+        ...(client.admitsClarifyBatch ? { clarify_batch: true } : {}),
+        ...(client.isCanonicalSession
+          ? { submission_id: `${active.runtimeId}-${Date.now()}-${++localMessageIdRef.current}` }
+          : {}),
         profile,
         session_id: active.runtimeId,
         surface: "gui",
@@ -471,6 +634,127 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
     }
   }, [profile]);
 
+  const commitSettledClarify = useCallback(
+    (
+      request: PendingClarifyRequest,
+      answers: Record<string, string | null>,
+      outcome: "skipped" | "submitted",
+    ) => {
+      const entries: ClarifyResponseEntry[] = request.questions.map((question) => ({
+        answer: answers[question.qid] ?? null,
+        multiSelect: question.multiSelect,
+        question: question.question,
+      }));
+      const settledItem: ChatMessage = {
+        clarify: { entries, outcome },
+        content: "",
+        id: newMessageId("user"),
+        role: "user",
+      };
+      const currentAssistantId = assistantMessageIdRef.current;
+      pinnedToBottomRef.current = true;
+      setMessages((current) => {
+        if (!currentAssistantId) {
+          return [...current, settledItem];
+        }
+        const index = current.findIndex((item) => item.id === currentAssistantId);
+        if (index < 0) {
+          return [...current, settledItem];
+        }
+        const assistantItem = current[index];
+        if (!assistantItem.content.trim()) {
+          return [
+            ...current.slice(0, index),
+            settledItem,
+            ...current.slice(index),
+          ];
+        }
+        const nextAssistantId = newMessageId("assistant");
+        assistantMessageIdRef.current = nextAssistantId;
+        return [
+          ...current.slice(0, index),
+          { ...assistantItem, streaming: false },
+          settledItem,
+          { content: "", id: nextAssistantId, role: "assistant", streaming: true },
+          ...current.slice(index + 1),
+        ];
+      });
+    },
+    [newMessageId],
+  );
+
+  const confirmClarify = useCallback(
+    async (request: PendingClarifyRequest, answers: Record<string, string | null>) => {
+      const client = clientRef.current;
+      if (!client) return;
+      setClarifySubmittingId(request.requestId);
+      setError(null);
+      let expired = false;
+      try {
+        if (request.promptCard) {
+          const firstQuestion = request.questions[0];
+          const answer = (firstQuestion && answers[firstQuestion.qid]) ?? "";
+          await client.request("clarify.respond", {
+            answer,
+            execution_generation: request.promptCard.executionGeneration,
+            prompt_id: request.promptCard.promptId,
+            session_id: request.sessionId,
+          });
+        } else {
+          for (const question of request.questions) {
+            const reply = await client.request<{ status?: string }>("clarify.lock", {
+              answer: answers[question.qid] ?? null,
+              ...(profile ? { profile } : {}),
+              question_id: question.qid,
+              request_id: request.requestId,
+            });
+            if (reply?.status === "expired") {
+              expired = true;
+              break;
+            }
+          }
+        }
+        setClarifyBySession((current) => dropClarifyById(current, request.requestId));
+        if (!expired) {
+          commitSettledClarify(request, answers, "submitted");
+        }
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setClarifySubmittingId((current) => (current === request.requestId ? null : current));
+      }
+    },
+    [commitSettledClarify, profile],
+  );
+
+  const skipClarifyCard = useCallback(
+    async (request: PendingClarifyRequest) => {
+      const client = clientRef.current;
+      if (request.promptCard && client) {
+        setClarifySubmittingId(request.requestId);
+        try {
+          await client.request("clarify.respond", {
+            answer: "",
+            execution_generation: request.promptCard.executionGeneration,
+            prompt_id: request.promptCard.promptId,
+            session_id: request.sessionId,
+          });
+        } catch (reason) {
+          setError(errorText(reason));
+          setClarifySubmittingId((current) => (current === request.requestId ? null : current));
+          return;
+        } finally {
+          setClarifySubmittingId((current) => (current === request.requestId ? null : current));
+        }
+      } else {
+        request.respond?.({});
+      }
+      setClarifyBySession((current) => dropClarifyById(current, request.requestId));
+      commitSettledClarify(request, {}, "skipped");
+    },
+    [commitSettledClarify],
+  );
+
   const retryConnection = useCallback(() => {
     loadedTargetRef.current = null;
     setReadyConnectionKey("");
@@ -488,29 +772,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
 
   const openInBoardViewer = useCallback(
     (filePath: string) => {
-      const trimmed = filePath.trim();
-      let candidatePath = trimmed;
-      if (!/[\\/]/.test(trimmed)) {
-        const targetName = getKicadPcbFileName(trimmed).toLowerCase();
-        const history = messagesRef.current;
-        for (let i = history.length - 1; i >= 0; i -= 1) {
-          const text = history[i]?.content;
-          if (!text) continue;
-          const matches = extractKicadPcbMatches(text);
-          const fullMatch = [...matches]
-            .reverse()
-            .find((m) => /[\\/]/.test(m.path) && getKicadPcbFileName(m.path).toLowerCase() === targetName);
-          if (fullMatch) {
-            candidatePath = fullMatch.path;
-            break;
-          }
-        }
-      }
+      const candidatePath = resolveViewablePathFromMessages(filePath, messagesRef.current);
       const sessionId = activeSessionRef.current?.storedId || resumeParam || undefined;
       const resolvedPath = sessionId
         ? candidatePath
         : resolveWorkspaceRelativePath(candidatePath, workspaceCwd);
-      const target = buildBoardViewerTarget(resolvedPath, {
+      const target = buildViewableViewerTarget(resolvedPath, {
         profile: profile || undefined,
         sessionId,
       });
@@ -572,9 +839,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
       <div className="flex min-h-0 flex-1 gap-3">
         <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/60 bg-background-base shadow-sm">
           <header className="flex shrink-0 items-center gap-3 border-b border-border/60 px-4 py-3 sm:px-6">
-            <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary/10 text-lg text-primary">
-              <span aria-hidden>☤</span>
-            </div>
+            <img
+              src="/logoeda.png"
+              alt=""
+              aria-hidden="true"
+              className="h-9 w-9 shrink-0 rounded-xl bg-white p-1 object-contain"
+            />
             <div className="min-w-0 flex-1">
               <div className="truncate text-sm font-semibold text-foreground">
                 {sessionTitle || "Agent EDA"}
@@ -686,7 +956,12 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
                     className={message.role === "user" ? "flex justify-end" : "flex items-start gap-3"}
                     key={message.id}
                   >
-                    {message.role === "user" ? (
+                    {message.clarify ? (
+                      <ChatClarifySettledCard
+                        entries={message.clarify.entries}
+                        outcome={message.clarify.outcome}
+                      />
+                    ) : message.role === "user" ? (
                       <div className="max-w-[88%] whitespace-pre-wrap rounded-3xl bg-secondary/70 px-4 py-3 text-sm leading-6 text-foreground sm:max-w-[80%]">
                         {message.content}
                       </div>
@@ -715,6 +990,15 @@ export default function BrowserChatPage({ isActive = true }: { isActive?: boolea
                     )}
                   </div>
                 ))}
+                {activeClarify && (
+                  <ChatClarifyCard
+                    key={`${activeClarify.requestId}:${JSON.stringify(activeClarify.lockedAnswers ?? {})}`}
+                    onSkip={() => void skipClarifyCard(activeClarify)}
+                    onSubmit={(answers) => void confirmClarify(activeClarify, answers)}
+                    request={activeClarify}
+                    submitting={clarifySubmittingId === activeClarify.requestId}
+                  />
+                )}
                 {loadingHistory && <div className="min-h-8" />}
               </div>
             )}

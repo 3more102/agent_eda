@@ -52,7 +52,7 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
 # Page icons, matched exactly. Browsers fetch them without cookies (the Webapp's page icon and
 # home-screen icon are ``/apple-touch-icon.png``), so behind the gate they hit the sign-in redirect
 # and log an auto-SSO ``login_start`` with no sign-in behind it.
-_GATE_PUBLIC_ICONS: frozenset[str] = frozenset({"/apple-touch-icon.png"})
+_GATE_PUBLIC_ICONS: frozenset[str] = frozenset({"/apple-touch-icon.png", "/logoeda.png"})
 
 
 def _path_is_public(path: str) -> bool:

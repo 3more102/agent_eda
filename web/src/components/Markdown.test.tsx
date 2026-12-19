@@ -27,6 +27,8 @@ async function renderMarkdown(content: string) {
         <Routes>
           <Route path="/chat" element={<Markdown content={content} />} />
           <Route path="/board-viewer" element={<LocationProbe />} />
+          <Route path="/schematic-viewer" element={<LocationProbe />} />
+          <Route path="/image-viewer" element={<LocationProbe />} />
         </Routes>
       </MemoryRouter>,
     );
@@ -89,5 +91,50 @@ describe("Markdown .kicad_pcb Board Viewer icon button", () => {
 
     const buttons = container.querySelectorAll('button[aria-label$="in Board Viewer"]');
     expect(buttons).toHaveLength(3);
+  });
+
+  it("renders an icon button beside .kicad_sch paths and navigates to /schematic-viewer", async () => {
+    await renderMarkdown("Generated `C:\\Users\\Admin\\eda\\amp.kicad_sch` and sheets/power.kicad_sch.");
+
+    const schBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open amp.kicad_sch in Schematic Viewer"]',
+    );
+    expect(schBtn).toBeTruthy();
+    expect(
+      container.querySelector('button[aria-label="Open power.kicad_sch in Schematic Viewer"]'),
+    ).toBeTruthy();
+
+    await act(async () => {
+      schBtn?.click();
+      await Promise.resolve();
+    });
+
+    const loc = container.querySelector('[data-testid="location"]')?.textContent;
+    expect(loc).toBe("/schematic-viewer?path=C%3A%5CUsers%5CAdmin%5Ceda%5Camp.kicad_sch");
+  });
+
+  it("renders icon buttons beside .svg, .png, and .jpg paths and navigates to /image-viewer", async () => {
+    await renderMarkdown(
+      "Rendered `C:\\Users\\Admin\\eda\\schematic.svg`, renders/top.png, and photo.jpg.",
+    );
+
+    const svgBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open schematic.svg in Image Viewer"]',
+    );
+    expect(svgBtn).toBeTruthy();
+    expect(
+      container.querySelector('button[aria-label="Open top.png in Image Viewer"]'),
+    ).toBeTruthy();
+    expect(
+      container.querySelector('button[aria-label="Open photo.jpg in Image Viewer"]'),
+    ).toBeTruthy();
+
+    await act(async () => {
+      svgBtn?.click();
+      await Promise.resolve();
+    });
+
+    const loc = container.querySelector('[data-testid="location"]')?.textContent;
+    expect(loc).toBe("/image-viewer?path=C%3A%5CUsers%5CAdmin%5Ceda%5Cschematic.svg");
   });
 });

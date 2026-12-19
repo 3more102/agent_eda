@@ -34,6 +34,7 @@ import {
   FileText,
   Globe,
   Heart,
+  Image as ImageIcon,
   KeyRound,
   Menu,
   MessageSquare,
@@ -87,6 +88,8 @@ const LogsPage = lazy(() => import("@/pages/LogsPage"));
 const AnalyticsPage = lazy(() => import("@/pages/AnalyticsPage"));
 const ModelsPage = lazy(() => import("@/pages/ModelsPage"));
 const BoardViewerPage = lazy(() => import("@/pages/BoardViewer"));
+const SchematicViewerPage = lazy(() => import("@/pages/SchematicViewer"));
+const ImageViewerPage = lazy(() => import("@/pages/ImageViewer"));
 const CronPage = lazy(() => import("@/pages/CronPage"));
 const ProfilesPage = lazy(() => import("@/pages/ProfilesPage"));
 const ProfileBuilderPage = lazy(() => import("@/pages/ProfileBuilderPage"));
@@ -160,6 +163,8 @@ const BUILTIN_ROUTES_CORE: Record<string, ComponentType> = {
   "/analytics": AnalyticsPage,
   "/models": ModelsPage,
   "/board-viewer": BoardViewerPage,
+  "/schematic-viewer": SchematicViewerPage,
+  "/image-viewer": ImageViewerPage,
   "/logs": LogsPage,
   "/cron": CronPage,
   "/skills": SkillsPage,
@@ -203,6 +208,16 @@ const BUILTIN_NAV_REST: NavItem[] = [
     labelKey: "boardViewer",
     label: "Board Viewer",
     icon: Globe,
+  },
+  {
+    path: "/schematic-viewer",
+    label: "Schematic Viewer",
+    icon: Activity,
+  },
+  {
+    path: "/image-viewer",
+    label: "Image Viewer",
+    icon: ImageIcon,
   },
   {
     path: "/models",

@@ -1,7 +1,7 @@
 /**
  * ChatPage — embeds `hermes --tui` inside the dashboard with inline file path
- * detection (Download button for all files + Eye button for `.kicad_pcb` files
- * that opens `/board-viewer`).
+ * detection (Download button for all files + Eye button for `.kicad_pcb`,
+ * `.kicad_sch`, and image files).
  */
 
 import { FitAddon } from "@xterm/addon-fit";
@@ -27,6 +27,12 @@ import { readStoredWorkspace, writeStoredWorkspace } from "@/lib/chat-workspaces
 import { latchChatActivation } from "@/lib/chat-activation";
 import { readChatPanelCollapsed, toggleChatPanelCollapsed } from "@/lib/chat-panel-collapsed";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import {
+  buildViewableViewerTarget,
+  getViewableViewerName,
+  isKicadPcbPath,
+  isViewableFilePath,
+} from "@/lib/kicad-pcb";
 import { normalizeSessionTitle } from "@/lib/chat-title";
 import { createPtyCompositionForwarder } from "@/lib/pty-composition";
 import { shouldRestoreTerminalFocus } from "@/lib/pty-focus";
@@ -126,16 +132,12 @@ interface InlinePathOverlay {
 }
 
 // Matches Windows paths (C:\...), Unix/home/relative paths (/..., ~/..., ./...),
-// multi-segment paths (dir/file.ext), or bare *.kicad_pcb filenames.
+// multi-segment paths (dir/file.ext), or bare viewable filenames.
 const FILE_PATH_RE =
-  /(?:[A-Za-z]:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+|(?:~[\\/]|\.{1,2}[\\/]|\/)[^\s"'`<>|*?()[\]{}\u2500-\u257F]+|[A-Za-z0-9_.-]+(?:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+)+|[A-Za-z0-9_.-]+\.kicad_pcb)/g;
+  /(?:[A-Za-z]:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+|(?:~[\\/]|\.{1,2}[\\/]|\/)[^\s"'`<>|*?()[\]{}\u2500-\u257F]+|[A-Za-z0-9_.-]+(?:[\\/][^\s"'`<>|*?()[\]{}\u2500-\u257F]+)+|[A-Za-z0-9_.-]+\.(?:kicad_(?:pcb|sch)|svg|png|jpe?g|webp|gif|bmp))/g;
 
 const FILE_EXT_RE = /\.[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]{0,15}$/;
 const URL_BEFORE_RE = /(?:https?|wss?|ftp):\/\/[^\s"'`<>]*$/i;
-
-function isKicadPcbPath(filePath: string): boolean {
-  return filePath.trim().toLowerCase().endsWith(".kicad_pcb");
-}
 
 function getFileName(filePath: string): string {
   const parts = filePath.split(/[\\/]/);
@@ -437,13 +439,14 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     [scopedProfile],
   );
 
-  // Navigate to Board Viewer for .kicad_pcb files
+  // Navigate to Board/Schematic/Image Viewer for viewable files
   const openInBoardViewer = useCallback(
     (filePath: string) => {
-      const params = new URLSearchParams({ path: filePath });
-      if (scopedProfile) params.set("profile", scopedProfile);
-      navigate(`/board-viewer?${params.toString()}`, {
-        state: { filePath, fileName: getFileName(filePath) },
+      const target = buildViewableViewerTarget(filePath, {
+        profile: scopedProfile || undefined,
+      });
+      navigate(target.url, {
+        state: target.state,
       });
     },
     [navigate, scopedProfile],
@@ -834,7 +837,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       const offsetX = screenRect.left - wrapRect.left;
       const offsetY = screenRect.top - wrapRect.top;
 
-      const buf = term.buffer.active;
+      const buf = term.buffer?.active;
+      if (!buf || typeof buf.getLine !== "function") return;
       const vpStart = buf.viewportY;
       const vpEnd = Math.min(buf.length - 1, vpStart + rows - 1);
 
@@ -861,8 +865,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
             endCol += 1;
           }
 
-          const isPcb = isKicadPcbPath(m.path);
-          const pillW = isPcb ? 52 : 26;
+          const isViewable = isViewableFilePath(m.path);
+          const pillW = isViewable ? 52 : 26;
           const rawX = offsetX + endCol * cellW + 6;
           const x = Math.round(
             Math.max(offsetX + 4, Math.min(rawX, offsetX + screenRect.width - pillW - 4)),
@@ -909,7 +913,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
 
     const scanTerminalForPaths = () => {
       if (unmounting) return;
-      const buf = term.buffer.active;
+      const buf = term.buffer?.active;
+      if (!buf || typeof buf.getLine !== "function") return;
       const cols = Math.max(1, term.cols);
       const startRow = Math.max(0, buf.length - 300);
       const found: string[] = [];
@@ -947,18 +952,24 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     const viewportEl = host.querySelector(".xterm-viewport");
     viewportEl?.addEventListener("scroll", scheduleOverlaySync, { passive: true });
 
-    const renderOverlayDisposable = term.onRender(() => {
-      scheduleOverlaySync();
-    });
+    const renderOverlayDisposable =
+      typeof term.onRender === "function"
+        ? term.onRender(() => {
+            scheduleOverlaySync();
+          })
+        : undefined;
 
-    const pathScanDisposable = term.onWriteParsed(() => {
-      scheduleOverlaySync();
-      if (pathScanTimer) clearTimeout(pathScanTimer);
-      pathScanTimer = setTimeout(() => {
-        pathScanTimer = null;
-        scanTerminalForPaths();
-      }, 150);
-    });
+    const pathScanDisposable =
+      typeof term.onWriteParsed === "function"
+        ? term.onWriteParsed(() => {
+            scheduleOverlaySync();
+            if (pathScanTimer) clearTimeout(pathScanTimer);
+            pathScanTimer = setTimeout(() => {
+              pathScanTimer = null;
+              scanTerminalForPaths();
+            }, 150);
+          })
+        : undefined;
 
     const _imeCompositionGuard = (e: KeyboardEvent) => {
       if (e.keyCode === 229 || e.key === "Process") {
@@ -1519,8 +1530,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
         pathScanTimer = null;
       }
       viewportEl?.removeEventListener("scroll", scheduleOverlaySync);
-      renderOverlayDisposable.dispose();
-      pathScanDisposable.dispose();
+      renderOverlayDisposable?.dispose();
+      pathScanDisposable?.dispose();
       setInlinePathOverlays([]);
       onDataDisposable?.dispose();
       onResizeDisposable?.dispose();
@@ -1823,7 +1834,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
             {inlinePathOverlays.length > 0 && (
               <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
                 {inlinePathOverlays.map((item) => {
-                  const isPcb = isKicadPcbPath(item.path);
+                  const isViewable = isViewableFilePath(item.path);
+                  const viewerLabel = getViewableViewerName(item.path);
                   const isBusy = downloadingPath === item.path;
                   return (
                     <div
@@ -1845,15 +1857,15 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
                       >
                         <Download className="h-3 w-3" />
                       </button>
-                      {isPcb && (
+                      {isViewable && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             openInBoardViewer(item.path);
                           }}
-                          title={`Open ${getFileName(item.path)} in Board Viewer`}
-                          aria-label={`Open ${getFileName(item.path)} in Board Viewer`}
+                          title={`Open ${getFileName(item.path)} in ${viewerLabel}`}
+                          aria-label={`Open ${getFileName(item.path)} in ${viewerLabel}`}
                           className="inline-flex h-4 w-4 items-center justify-center rounded text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200"
                         >
                           <Eye className="h-3 w-3" />
@@ -1981,7 +1993,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
                 Detected files:
               </span>
               {detectedFiles.map((filePath) => {
-                const isPcb = isKicadPcbPath(filePath);
+                const isViewable = isViewableFilePath(filePath);
+                const viewerLabel = getViewableViewerName(filePath);
                 const isBusy = downloadingPath === filePath;
                 return (
                   <div
@@ -2004,12 +2017,12 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
                     >
                       <Download className="h-3.5 w-3.5" />
                     </button>
-                    {isPcb && (
+                    {isViewable && (
                       <button
                         type="button"
                         onClick={() => openInBoardViewer(filePath)}
-                        title="Open in Board Viewer"
-                        aria-label={`Open ${getFileName(filePath)} in Board Viewer`}
+                        title={`Open in ${viewerLabel}`}
+                        aria-label={`Open ${getFileName(filePath)} in ${viewerLabel}`}
                         className="inline-flex items-center justify-center rounded p-0.5 text-emerald-500 hover:bg-emerald-500/15 hover:text-emerald-400"
                       >
                         <Eye className="h-3.5 w-3.5" />

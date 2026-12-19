@@ -2,9 +2,10 @@ import { Fragment, useMemo, type ReactNode } from "react";
 import { Eye } from "lucide-react";
 import { useInRouterContext, useNavigate } from "react-router";
 import {
-  buildBoardViewerTarget,
-  extractKicadPcbMatches,
-  getKicadPcbFileName,
+  buildViewableViewerTarget,
+  extractViewableFileMatches,
+  getKicadFileName,
+  getViewableViewerName,
   type BoardViewerTargetOptions,
 } from "@/lib/kicad-pcb";
 import { cn } from "@/lib/utils";
@@ -28,7 +29,8 @@ function BoardViewerButtonBase({
   className?: string;
   onActivate: () => void;
 }) {
-  const fileName = getKicadPcbFileName(filePath);
+  const fileName = getKicadFileName(filePath);
+  const viewerName = getViewableViewerName(filePath);
   return (
     <button
       type="button"
@@ -37,8 +39,8 @@ function BoardViewerButtonBase({
         event.stopPropagation();
         onActivate();
       }}
-      title={`Open ${fileName} in Board Viewer`}
-      aria-label={`Open ${fileName} in Board Viewer`}
+      title={`Open ${fileName} in ${viewerName}`}
+      aria-label={`Open ${fileName} in ${viewerName}`}
       className={cn(BUTTON_CLASSES, className)}
     >
       <Eye className="h-3.5 w-3.5" />
@@ -62,7 +64,7 @@ function RouterBoardViewerIconButton({
           onOpen(filePath);
           return;
         }
-        const target = buildBoardViewerTarget(filePath, targetOptions);
+        const target = buildViewableViewerTarget(filePath, targetOptions);
         navigate(target.url, { state: target.state });
       }}
     />
@@ -70,7 +72,8 @@ function RouterBoardViewerIconButton({
 }
 
 /**
- * Icon button placed beside a `.kicad_pcb` path to navigate to `/board-viewer`.
+ * Icon button placed beside a `.kicad_pcb`, `.kicad_sch`, or image path to
+ * navigate to `/board-viewer`, `/schematic-viewer`, or `/image-viewer`.
  * Safely works both inside and outside React Router (e.g. static unit tests).
  */
 export function BoardViewerIconButton(props: BoardViewerIconButtonProps) {
@@ -88,7 +91,7 @@ export function BoardViewerIconButton(props: BoardViewerIconButtonProps) {
           props.onOpen(props.filePath);
           return;
         }
-        const target = buildBoardViewerTarget(props.filePath, props.targetOptions);
+        const target = buildViewableViewerTarget(props.filePath, props.targetOptions);
         window.location.assign(target.url);
       }}
     />
@@ -96,8 +99,8 @@ export function BoardViewerIconButton(props: BoardViewerIconButtonProps) {
 }
 
 /**
- * Renders plain or preformatted text with an inline Board Viewer icon button
- * immediately beside every detected `.kicad_pcb` file path.
+ * Renders plain or preformatted text with an inline viewer icon button
+ * immediately beside every detected `.kicad_pcb`, `.kicad_sch`, or image path.
  */
 export function KicadPcbText({
   text,
@@ -110,7 +113,7 @@ export function KicadPcbText({
   boardViewerContext?: BoardViewerTargetOptions;
   renderSegment?: (segment: string, key: string) => ReactNode;
 }) {
-  const matches = useMemo(() => extractKicadPcbMatches(text), [text]);
+  const matches = useMemo(() => extractViewableFileMatches(text), [text]);
   const renderPart = renderSegment ?? ((segment: string) => segment);
 
   if (matches.length === 0) {

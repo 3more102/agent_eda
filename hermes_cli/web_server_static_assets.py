@@ -17,7 +17,7 @@ from hermes_cli._startup_fast import project_root_str
 STATIC_ASSET_PREFIXES: tuple[str, ...] = ("assets/", "ds-assets/", "fonts/", "fonts-terminal/")
 # Root page icons answer without sign-in, so a missing (or out-of-dist) icon must be a 404, not
 # the SPA shell served anonymously.
-STATIC_ASSET_FILES: frozenset[str] = frozenset({"apple-touch-icon.png", "favicon.ico"})
+STATIC_ASSET_FILES: frozenset[str] = frozenset({"apple-touch-icon.png", "favicon.ico", "logoeda.png"})
 _PUBLIC_FONT_DIRS: tuple[str, ...] = ("fonts", "fonts-terminal")
 _WEB_PUBLIC = Path(project_root_str()) / "web" / "public"
 
