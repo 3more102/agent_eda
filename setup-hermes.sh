@@ -277,6 +277,16 @@ if [ "$os" != win32 ]; then
         fi
 fi
 
+# The bootstrap interpreter carries no third-party dependencies — config
+# machinery (ruamel via hermes_yaml) lives in pm's committed environment.
+# Resolve pm's project python for the post-install steps and fall back to
+# the bootstrap interpreter when no environment is committed yet.
+runtime_py="$(cd "$SCRIPT_DIR" && "$boot_py" -c "
+from pm.environments import project_python
+print(project_python(__import__('pathlib').Path('.').resolve()))
+" 2>/dev/null || true)"
+[ -n "$runtime_py" ] || runtime_py="$boot_py"
+
 # ============================================================================
 # Update channel — follow main commits
 # ============================================================================
@@ -287,7 +297,7 @@ echo -e "${CYAN}→${NC} Selecting update channel..."
 # published release. Record main instead (unless an explicit choice
 # already exists); failure never blocks setup — the helper prints the
 # manual fallback.
-"$boot_py" "$SCRIPT_DIR/tools/setup_update_channel.py"
+"$runtime_py" "$SCRIPT_DIR/tools/setup_update_channel.py"
 
 # ============================================================================
 # Seed bundled skills into ~/.agent_eda/skills/
@@ -298,7 +308,7 @@ mkdir -p "$HERMES_SKILLS_DIR"
 
 echo ""
 echo "Syncing bundled skills to ~/.agent_eda/skills/ ..."
-if "$boot_py" -m tools.skills_sync 2>/dev/null; then
+if "$runtime_py" -m tools.skills_sync 2>/dev/null; then
     echo -e "${GREEN}✓${NC} Skills synced"
 else
     # Fallback: copy if sync script fails (missing deps, etc.)
@@ -317,10 +327,10 @@ echo -e "${CYAN}→${NC} Registering Agent-EDA tool plugins..."
 # (~/.agent_eda/plugins), never from this checkout, so the adapters must be
 # copied into the profile. Best-effort: a failure prints the manual command
 # and setup continues.
-if ! "$boot_py" -m tools.install_tool_plugins; then
+if ! "$runtime_py" -m tools.install_tool_plugins; then
     echo -e "${YELLOW}⚠${NC} Tool plugin registration failed; run 'python -m tools.install_tool_plugins' after setup." >&2
 fi
-if ! "$boot_py" -m tools.setup_eda_profile; then
+if ! "$runtime_py" -m tools.setup_eda_profile; then
     echo -e "${YELLOW}⚠${NC} Profile persona setup failed; run 'python -m tools.setup_eda_profile' after setup." >&2
 fi
 
