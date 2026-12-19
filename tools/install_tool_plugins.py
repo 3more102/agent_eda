@@ -56,6 +56,27 @@ def refresh_running_plugins(required=()):
     return True
 
 
+def enable_installed() -> None:
+    """Add the installed adapters to the profile's ``plugins.enabled`` allow-list.
+
+    Plugin discovery is opt-in: the loader loads only what ``plugins.enabled``
+    names, and on a profile whose allow-list predates these adapters the fresh
+    copies stay dormant until something enables them. Walk the same activation
+    path as ``eda plugins enable`` so toolset selection and saved lists stay
+    consistent with a manual enable. Best-effort: a failure names the manual
+    command and never blocks the install.
+    """
+    from hermes_cli.plugins_cmd import cmd_enable
+
+    for plugin in PLUGIN_NAMES:
+        try:
+            cmd_enable(plugin)
+        except SystemExit as exc:
+            print(f"Could not enable {plugin} ({exc}); run 'eda plugins enable {plugin}'.")
+        except Exception as exc:
+            print(f"Could not enable {plugin} ({exc}); run 'eda plugins enable {plugin}'.")
+
+
 def install() -> Path:
     destination_root = get_hermes_home() / "plugins"
     for plugin in PLUGIN_NAMES:
@@ -75,6 +96,7 @@ def install() -> Path:
                 )
         print(f"Installed {plugin} -> {destination}")
     refresh_running_plugins()
+    enable_installed()
     return destination_root
 
 
