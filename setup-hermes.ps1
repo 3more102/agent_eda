@@ -136,6 +136,18 @@ if ($pathEntries -notcontains $binDir) {
     Write-Host "$binDir is already on the Windows User PATH" -ForegroundColor Green
 }
 
+# The bootstrap interpreter carries no third-party dependencies - config
+# machinery (ruamel via hermes_yaml) lives in pm's committed environment.
+# Resolve pm's project python for the post-install steps and fall back to
+# the bootstrap interpreter when no environment is committed yet.
+$runtimePy = (& $bootPy.Trim() -c @"
+from pm.environments import project_python
+from pathlib import Path
+print(project_python(Path(r'$repo').resolve()))
+"@ 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $runtimePy) { $runtimePy = $bootPy.Trim() }
+$runtimePy = ($runtimePy | Select-Object -Last 1).ToString().Trim()
+
 # ---------------------------------------------------------------------------
 # Update channel - follow main commits
 # ---------------------------------------------------------------------------
@@ -145,7 +157,7 @@ if ($pathEntries -notcontains $binDir) {
 # already exists); failure never blocks setup - the helper prints the
 # manual fallback.
 Write-Host 'Selecting update channel...' -ForegroundColor Cyan
-& $bootPy.Trim() (Join-Path $repo 'tools/setup_update_channel.py')
+& $runtimePy (Join-Path $repo 'tools/setup_update_channel.py')
 
 # ---------------------------------------------------------------------------
 # Environment file
@@ -181,9 +193,9 @@ if ((Test-Path $sync) -and (Test-Path $venvPy)) {
 Write-Host 'Registering Agent-EDA tool plugins...' -ForegroundColor Cyan
 Push-Location $repo
 try {
-    & $bootPy.Trim() -m tools.install_tool_plugins
+    & $runtimePy -m tools.install_tool_plugins
     if ($LASTEXITCODE -ne 0) { Write-Host 'Tool plugin registration failed; run: python -m tools.install_tool_plugins' -ForegroundColor Yellow }
-    & $bootPy.Trim() -m tools.setup_eda_profile
+    & $runtimePy -m tools.setup_eda_profile
     if ($LASTEXITCODE -ne 0) { Write-Host 'Profile persona setup failed; run: python -m tools.setup_eda_profile' -ForegroundColor Yellow }
 } finally {
     Pop-Location
