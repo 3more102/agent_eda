@@ -64,6 +64,10 @@ The examples use the Linux/macOS venv path. In Windows PowerShell, use
 ## Additional outputs when a board is supplied
 
 - `<prefix>_board.json`: dimensions from the board's `Edge.Cuts` bounds.
+  Circular arcs with `start`, `mid`, and `end` include only the cardinal
+  extrema on their actual sweep; the same treatment applies to footprint arcs.
+  Extents describe centerline geometry, not graphical stroke width, and an
+  axis-aligned bounding box is not a test for clearance at curved edges.
 - `<prefix>_layers.json`: copper-layer list and zone-fill mapping.
 - `<prefix>_mechanical.json`: non-plated holes and keepout bounds.
 - `<prefix>_footprints.json` includes embedded footprint geometry for matching

@@ -42,10 +42,40 @@ def _layer(node: list) -> str:
     return value(node, "layer")
 
 
+def _arc_extrema(node: list) -> list[tuple[float, float]]:
+    """Return cardinal points on the sweep of a modern KiCad three-point arc."""
+    start, mid, end = (_xy(child(node, tag)) for tag in ("start", "mid", "end"))
+    if start is None or mid is None or end is None:
+        return []
+    # Work relative to the start to avoid cancellation from board offsets.
+    bx, by = mid[0] - start[0], mid[1] - start[1]
+    ex, ey = end[0] - start[0], end[1] - start[1]
+    turn = bx * ey - by * ex
+    if not turn or not math.isfinite(turn):
+        return []
+    b2, e2 = bx * bx + by * by, ex * ex + ey * ey
+    cx = (b2 * ey - e2 * by) / (2 * turn)
+    cy = (bx * e2 - ex * b2) / (2 * turn)
+    radius = math.hypot(cx, cy)
+    if not math.isfinite(radius):
+        return []
+
+    begin = math.atan2(-cy, -cx)
+    finish = math.atan2(ey - cy, ex - cx)
+    direction = 1 if turn > 0 else -1
+    sweep = (direction * (finish - begin)) % math.tau
+    x, y = start[0] + cx, start[1] + cy
+    cardinal = ((0, (x + radius, y)), (math.pi / 2, (x, y + radius)),
+                (math.pi, (x - radius, y)), (-math.pi / 2, (x, y - radius)))
+    return [p for angle, p in cardinal if (direction * (angle - begin)) % math.tau <= sweep]
+
+
 def _primitive_points(node: list) -> list[tuple[float, float]]:
     tag = str(node[0])
     points = _points(node)
-    if tag == "fp_circle" or tag == "gr_circle":
+    if tag in {"fp_arc", "gr_arc"}:
+        points.extend(_arc_extrema(node))
+    elif tag in {"fp_circle", "gr_circle"}:
         center = _xy(child(node, "center"))
         end = _xy(child(node, "end"))
         if center and end:
