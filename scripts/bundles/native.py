@@ -278,11 +278,13 @@ def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
     with _phase("pm-runtime (independent locked dependencies)"):
         stage_pm_runtime(out, python_bin, repo_dir, cache=cache)
 
+    from pm.filesystem import long_root, remove_tree
+
     # Build + sync INSIDE the staged repo: the editable project install
     # must point at the payload's own tree, not this checkout.
     venv_dir = out / "venv"
     if venv_dir.exists():
-        shutil.rmtree(venv_dir)
+        remove_tree(long_root(venv_dir))
     env = dict(build_env)
     from pm import build_environment
 
@@ -310,8 +312,6 @@ def _prepare_native(*, out: Path, ref: str, source: Path, cache: Path,
     # stage_uv_cache). Any per-install venv rebuild —
     # plugin extras, feature changes — resolves entirely from the shipped
     # wheels with zero network access, on every profile of this install.
-    from pm.filesystem import long_root, remove_tree
-
     payload_cache = out / "uv-cache"
     if payload_cache.exists():
         remove_tree(long_root(payload_cache))
