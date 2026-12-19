@@ -4,7 +4,10 @@ Design contract (decided 2026-12-18): the *agent* performs web discovery (its
 WebSearch tool) and passes candidate URLs here. This tool never trusts a
 candidate — every download is accepted or rejected purely by content sniffing:
 plain-text SPICE (.SUBCKT/.MODEL), correct part mention, no HTML, no PDF, no
-encrypted models. Wrong content is discarded and the next candidate is tried.
+encrypted models (PSpice, Cadence and LTspice encrypted headers all count).
+Archive members are content-verified individually; a zip is accepted only when
+at least one member is plain-text SPICE. Wrong content is discarded and the
+next candidate is tried.
 If nothing passes, the result is an honest MODEL_NOT_PUBLISHED with the full
 trial record — never a wrong file.
 """
@@ -14,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import io
 import re
-import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -25,7 +27,14 @@ from .status import AcquisitionStatus, FetchResult, ReasonCode
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 100
 MODEL_EXTENSIONS = {".lib", ".cir", ".sub", ".mod", ".sp", ".spi"}
-ENCRYPTION_MARKERS = ("*SEC.5", ".ENCRYPT", "ENCRYPTED_PSPICE")
+ENCRYPTION_MARKERS = (
+    "*SEC.5",                  # PSpice encrypted section marker
+    ".ENCRYPT",                # generic SPICE encryption directive
+    "ENCRYPTED_PSPICE",        # PSpice encrypted model header
+    "$ENCRYPTED_LIB",          # Cadence/PSpice encrypted library, e.g. "**$ENCRYPTED_LIB"
+    "$CDNENCSTART",            # Cadence ciphertext block start, e.g. "$CDNENCSTART_ADV2"
+    "LTSPICE ENCRYPTED FILE",  # LTspice encrypted library header
+)
 _LOGIN_PHRASES = ("sign in to download", "log in to download", "login to download",
                   "register to download")
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -111,18 +120,29 @@ class GenericSpiceFetcher:
     # -- helpers ---------------------------------------------------------
     def _try_archive(self, url: str, part: str, raw: bytes, tried: list[dict]) -> FetchResult | None:
         try:
-            with tempfile.TemporaryDirectory():
-                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-                    members = [m for m in archive.namelist()
-                               if Path(m).suffix.lower() in MODEL_EXTENSIONS][:MAX_ARCHIVE_MEMBERS]
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                members = [m for m in archive.namelist()
+                           if Path(m).suffix.lower() in MODEL_EXTENSIONS][:MAX_ARCHIVE_MEMBERS]
                 if not members:
                     tried.append({"url": url, "outcome": "archive_without_spice_members"})
                     return None
+                outcomes: list[str] = []
+                for member in members:
+                    accept, reason, _text = content_gate(archive.read(member), part)
+                    if accept:
+                        # At least one plain-text SPICE member: save whole archive.
+                        return self._save(url, part, raw)
+                    outcomes.append(reason.value)
         except zipfile.BadZipFile:
             tried.append({"url": url, "outcome": "bad_zip"})
             return None
-        # Archive has SPICE-looking members; save whole archive and accept.
-        return self._save(url, part, raw)
+        outcome = "archive_without_spice_members"
+        if any("ENCRYPTED" in value for value in outcomes):
+            outcome = ReasonCode.ENCRYPTED_MODEL_UNSUPPORTED.value
+        elif outcomes:
+            outcome = outcomes[0]
+        tried.append({"url": url, "outcome": outcome})
+        return None
 
     def _save(self, url: str, part: str, raw: bytes) -> FetchResult:
         name = Path(url).name or "model_download"

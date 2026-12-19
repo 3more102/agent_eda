@@ -1,19 +1,30 @@
 """onsemi-first discovery, download, and validation without Hermes dependencies.
 
-onsemi publishes text SPICE collateral at stable direct URLs:
+onsemi publishes text SPICE collateral at two stable public locations:
+
     https://www.onsemi.com/pub/Collateral/<PART>.LIB
-Verified live 2026-12-18 with 2N7002 (200, real MOSFET model text). Known
-onsemi edge behaviour learned from live probing: wrong collateral names return
-HTTP 200 with an HTML fallback page, so status codes can never be trusted —
-every candidate is decided by content sniffing only.
+    https://www.onsemi.com/download/models/zip/<part> spice model.zip
+        (also "pspice model", "pspice models", "_ltspice_model")
+
+and the model catalogue also serves ``download/models/lib/<orderable> (spice
+model).lib``. The catalogue zips are only linked from product, block-diagram
+and evaluation-board pages, so the acquirer probes the direct URL patterns
+instead of scraping those pages.
+
+Verified live 2026-12-19: 2N7002/BSS138 from Collateral; NCP1117, NCP1252,
+NCV12711 and NCV8164 from the model catalogue. Known onsemi edge behaviour
+learned from live probing: wrong collateral names return HTTP 200 with an
+HTML fallback page, so status codes can never be trusted — every candidate is
+decided by content sniffing only.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import re
-import shutil
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -23,15 +34,33 @@ from .status import AcquisitionResult, AcquisitionStatus, ReasonCode
 
 ONSEMI_HOSTS = {"onsemi.com", "www.onsemi.com"}
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+MAX_ARCHIVE_MEMBERS = 100
 MODEL_EXTENSIONS = {".lib", ".cir", ".sub", ".mod", ".sp", ".spi"}
-ENCRYPTION_MARKERS = ("*SEC.5", ".ENCRYPT", "ENCRYPTED_PSPICE")
+ENCRYPTION_MARKERS = (
+    "*SEC.5",                  # PSpice encrypted section marker
+    ".ENCRYPT",                # generic SPICE encryption directive
+    "ENCRYPTED_PSPICE",        # PSpice encrypted model header
+    "$ENCRYPTED_LIB",          # Cadence/PSpice encrypted library, e.g. "**$ENCRYPTED_LIB"
+    "$CDNENCSTART",            # Cadence ciphertext block start, e.g. "$CDNENCSTART_ADV2"
+    "LTSPICE ENCRYPTED FILE",  # LTspice encrypted library header
+)
 SUPPORTED_ASSETS = {"spice", "pspice"}
+_ZIP_MAGIC = b"PK"
 
 _PART_SANITIZE_RE = re.compile(r"[^A-Za-z0-9\-]")
 _COLLATERAL_PATTERNS = (
     "https://www.onsemi.com/pub/Collateral/{part}.LIB",
     "https://www.onsemi.com/pub/Collateral/{part}.LIB.zip",
     "https://www.onsemi.com/pub/Collateral/{part}.SPICE",
+)
+# Model-catalogue stems are lowercase series names with spaces.
+_CATALOG_PATTERNS = (
+    "https://www.onsemi.com/download/models/zip/{part} spice model.zip",
+    "https://www.onsemi.com/download/models/zip/{part} pspice model.zip",
+    "https://www.onsemi.com/download/models/zip/{part} pspice models.zip",
+    "https://www.onsemi.com/download/models/zip/{part}_ltspice_model.zip",
+    "https://www.onsemi.com/download/models/lib/{part} (spice model).lib",
+    "https://www.onsemi.com/download/models/lib/{part} (pspice model).lib",
 )
 
 
@@ -54,7 +83,7 @@ def _fetch(url: str, timeout: float = 30.0) -> HttpResponse:
         )
 
 
-def content_gate(raw: bytes, part_number: str) -> tuple[bool, str, str]:
+def content_gate(raw: bytes, part_number: str) -> tuple[bool, ReasonCode, str]:
     """Decide download acceptance by content only. Returns (accept, reason_code, text)."""
     if raw[:5] == b"%PDF-":
         return False, ReasonCode.NOT_SPICE_CONTENT, ""
@@ -74,12 +103,44 @@ def content_gate(raw: bytes, part_number: str) -> tuple[bool, str, str]:
     return True, ReasonCode.MODEL_NOT_PUBLISHED, text  # accept; reason unused on success
 
 
+def _zip_model_members(body: bytes, part_number: str) -> tuple[list[tuple[str, bytes]], ReasonCode | None]:
+    """Content-verify archive members. Returns (accepted members, rejection reason)."""
+    accepted: list[tuple[str, bytes]] = []
+    rejected: list[ReasonCode] = []
+    try:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            members = [m for m in archive.namelist()
+                       if Path(m).suffix.lower() in MODEL_EXTENSIONS][:MAX_ARCHIVE_MEMBERS]
+            for member in members:
+                raw = archive.read(member)
+                ok, reason, _ = content_gate(raw, part_number)
+                if ok:
+                    accepted.append((member, raw))
+                else:
+                    rejected.append(reason)
+    except zipfile.BadZipFile:
+        return [], ReasonCode.NOT_SPICE_CONTENT
+    if accepted:
+        return accepted, None
+    if any(reason == ReasonCode.ENCRYPTED_MODEL_UNSUPPORTED for reason in rejected):
+        return [], ReasonCode.ENCRYPTED_MODEL_UNSUPPORTED
+    return [], (rejected[0] if rejected else ReasonCode.NOT_SPICE_CONTENT)
+
+
 def _variant_candidates(part_number: str) -> list[str]:
     base = _PART_SANITIZE_RE.sub("", part_number).upper()
     candidates = [base]
     if base.endswith("G"):  # onsemi orderable suffix (2N7002LT1G -> 2N7002LT1)
         candidates.append(base[:-1])
     return candidates
+
+
+def _urls_for_variant(variant: str) -> list[str]:
+    """Direct candidate URLs for one series stem (Collateral, then catalogue)."""
+    urls = [pattern.format(part=variant) for pattern in _COLLATERAL_PATTERNS]
+    urls += [urllib.parse.quote(pattern.format(part=variant.lower()), safe=":/()")
+             for pattern in _CATALOG_PATTERNS]
+    return urls
 
 
 class OnsemiModelAcquirer:
@@ -100,8 +161,7 @@ class OnsemiModelAcquirer:
 
         tried: list[dict] = []
         for variant in _variant_candidates(part):
-            for pattern in _COLLATERAL_PATTERNS:
-                url = pattern.format(part=variant)
+            for url in _urls_for_variant(variant):
                 try:
                     response = self.fetcher(url)
                 except urllib.error.HTTPError as exc:
@@ -111,14 +171,9 @@ class OnsemiModelAcquirer:
                     tried.append({"url": url, "outcome": f"network_error: {exc}"})
                     continue
 
-                accept, reason, _text = content_gate(response.body, variant)
-                if accept:
-                    files = self._save(url, variant, response.body)
-                    if response.url.lower().endswith(".zip") or response.body[:2] == b"PK":
-                        extracted = self._extract_zip_files(response.body, out_dir=files.parent)
-                        files_list = [str(p) for p in extracted]
-                    else:
-                        files_list = [str(files)]
+                accepted = self._accept_response(url, variant, response, tried)
+                if accepted is not None:
+                    files_list, title = accepted
                     return AcquisitionResult(
                         status=AcquisitionStatus.DOWNLOADED,
                         part_number=part,
@@ -128,13 +183,12 @@ class OnsemiModelAcquirer:
                         files=files_list,
                         sha256={f: self._sha256(f) for f in files_list},
                         model_resources=[{
-                            "title": f"onsemi SPICE collateral {variant}",
+                            "title": title,
                             "download_url": url,
                             "files": files_list,
                         }],
                         exact_part_model_found=True,
                     )
-                tried.append({"url": url, "outcome": reason.value if hasattr(reason, "value") else str(reason)})
 
         reason_code = ReasonCode.MODEL_NOT_PUBLISHED
         detail = "No onsemi SPICE collateral accepted by content verification."
@@ -144,29 +198,41 @@ class OnsemiModelAcquirer:
         return self._result(AcquisitionStatus.UNAVAILABLE, part, asset, reason_code, detail, product_url)
 
     # -- helpers ---------------------------------------------------------
+    def _accept_response(self, url: str, variant: str, response, tried: list[dict]):
+        """Content-verify one response; store and return (files, title) when accepted."""
+        if response.body[:2] == _ZIP_MAGIC:
+            members, reason = _zip_model_members(response.body, variant)
+            if reason is not None:
+                tried.append({"url": url, "outcome": reason.value})
+                return None
+            files_list = self._store_archive(url, variant, response.body, members)
+            return files_list, f"onsemi model archive {variant}"
+
+        accept, reason, _text = content_gate(response.body, variant)
+        if not accept:
+            tried.append({"url": url, "outcome": reason.value})
+            return None
+        files_list = [str(self._save(url, variant, response.body))]
+        return files_list, f"onsemi SPICE collateral {variant}"
+
     def _save(self, url: str, variant: str, body: bytes) -> Path:
-        target = self.output_root / variant / Path(url).name
+        name = Path(urllib.parse.unquote(url)).name or "model_download"
+        target = self.output_root / variant / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(body)
         return target
 
-    def _extract_zip_files(self, body: bytes, out_dir: Path) -> list[Path]:
-        import io, tempfile
-        extracted: list[Path] = []
-        with tempfile.TemporaryDirectory():
-            with zipfile.ZipFile(io.BytesIO(body)) as archive:
-                members = [m for m in archive.namelist()
-                           if Path(m).suffix.lower() in MODEL_EXTENSIONS][:100]
-                for member in members:
-                    raw = archive.read(member)
-                    accept, _reason, _ = content_gate(raw, "")
-                    if not accept:
-                        continue
-                    dest = out_dir / "extracted" / Path(member).name
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(raw)
-                    extracted.append(dest)
-        return extracted
+    def _store_archive(self, url: str, variant: str, body: bytes,
+                       members: list[tuple[str, bytes]]) -> list[str]:
+        archive_path = self._save(url, variant, body)
+        extracted_dir = archive_path.parent / "extracted"
+        extracted_dir.mkdir(parents=True, exist_ok=True)
+        files_list = [str(archive_path)]
+        for member, raw in members:
+            dest = extracted_dir / Path(member).name
+            dest.write_bytes(raw)
+            files_list.append(str(dest))
+        return files_list
 
     @staticmethod
     def _sha256(path: str) -> str:

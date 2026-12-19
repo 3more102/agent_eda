@@ -31,8 +31,8 @@ PLUGIN_FILES = {
     "nxp_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
     "st_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
     "ti_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
-    "onsemi_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py", "service.py", "status.py"),
-    "generic_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py", "service.py", "status.py"),
+    "onsemi_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
+    "generic_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
 }
 
 

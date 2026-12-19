@@ -27,6 +27,8 @@ TOOL_NAMES = (
     "acquire_nxp_model",
     "acquire_st_model",
     "acquire_ti_model",
+    "acquire_onsemi_model",
+    "fetch_spice_model_from_urls",
 )
 
 
@@ -161,7 +163,7 @@ def setup_tool(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", choices=TOOL_NAMES, help="set up one tool; default sets up all 12")
+    parser.add_argument("--tool", choices=TOOL_NAMES, help="set up one tool; default sets up all 14")
     parser.add_argument(
         "--python", default="3.12",
         help=("Python version for newly created environments (default: 3.12; "
