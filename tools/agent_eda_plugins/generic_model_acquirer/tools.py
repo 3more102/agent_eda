@@ -1,4 +1,9 @@
-"""Agent-facing tool wrapper for the generic SPICE model fetcher."""
+"""Hermes-facing tool wrapper for the generic SPICE model fetcher.
+
+The agent searches; this tool verifies. Candidate URLs come from the agent's
+own WebSearch results and every download is accepted or rejected by the
+content gate only — never a wrong file is returned.
+"""
 
 from __future__ import annotations
 
@@ -7,14 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from tools.registry import tool_error, tool_result
+from tools.tool_environment import run_plugin_handler
 
-from .service import GenericSpiceFetcher
+from tools.mode_acquisation.generic_model_acquirer.service import GenericSpiceFetcher
+
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_OUTPUT_DIR = _PROJECT_ROOT / "generated" / "generic_model_acquirer"
 
 
-def _handle_fetch_spice_model_from_urls(args: dict, **_kw: Any) -> str:
+def _handle_fetch_spice_model_from_urls_in_environment(args: dict, **_kw: Any) -> str:
     part_number = str(args.get("part_number") or "").strip()
     candidate_urls = args.get("candidate_urls") or []
     if not part_number:
@@ -31,12 +38,22 @@ def _handle_fetch_spice_model_from_urls(args: dict, **_kw: Any) -> str:
     return tool_result(json.dumps(result.to_dict(), indent=2))
 
 
+def _handle_fetch_spice_model_from_urls(args: dict, **_kw: Any) -> str:
+    return run_plugin_handler(
+        "fetch_spice_model_from_urls", "generic_model_acquirer.tools",
+        "_handle_fetch_spice_model_from_urls_in_environment", args,
+        timeout_seconds=900,
+    )
+
+
 FETCH_SCHEMA: dict[str, Any] = {
     "name": "fetch_spice_model_from_urls",
     "description": (
         "Download and content-verify a SPICE model from candidate URLs you found via WebSearch. "
         "Acceptance is decided only by content: plain-text SPICE statements, correct part number, "
-        "no HTML/PDF/encrypted models. Rejected candidates are discarded and the next is tried. "
+        "no HTML/PDF/encrypted models (PSpice, Cadence and LTspice encryption headers). Archive "
+        "members are content-verified individually. Rejected candidates are discarded and the "
+        "next is tried."
         "Returns a JSON manifest with status, per-candidate outcomes, saved files, and SHA-256 digests."
     ),
     "parameters": {
@@ -52,8 +69,3 @@ FETCH_SCHEMA: dict[str, Any] = {
         "required": ["part_number", "candidate_urls"],
     },
 }
-
-TOOL_HANDLERS = {
-    "fetch_spice_model_from_urls": _handle_fetch_spice_model_from_urls,
-}
-TOOL_SCHEMAS = [FETCH_SCHEMA]

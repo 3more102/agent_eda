@@ -1,0 +1,7 @@
+name: generic_model_acquirer
+version: 1.0.0
+description: "Verify-and-save SPICE models from any agent-supplied URL. The agent searches; this tool decides by content only."
+author: BoltzmannLabs
+kind: standalone
+provides_tools:
+  - fetch_spice_model_from_urls
