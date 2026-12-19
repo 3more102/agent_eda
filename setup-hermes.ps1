@@ -173,6 +173,23 @@ if ((Test-Path $sync) -and (Test-Path $venvPy)) {
 }
 
 # ---------------------------------------------------------------------------
+# Register Agent-EDA tool plugins + persona in the profile
+# ---------------------------------------------------------------------------
+# The gateway discovers plugins only from the profile home's plugins folder,
+# never from this checkout, so the adapters must be copied into the profile.
+# Best-effort: a failure prints the manual command and setup continues.
+Write-Host 'Registering Agent-EDA tool plugins...' -ForegroundColor Cyan
+Push-Location $repo
+try {
+    & $bootPy.Trim() -m tools.install_tool_plugins
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Tool plugin registration failed; run: python -m tools.install_tool_plugins' -ForegroundColor Yellow }
+    & $bootPy.Trim() -m tools.setup_eda_profile
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Profile persona setup failed; run: python -m tools.setup_eda_profile' -ForegroundColor Yellow }
+} finally {
+    Pop-Location
+}
+
+# ---------------------------------------------------------------------------
 # Done
 # ---------------------------------------------------------------------------
 Write-Host ''

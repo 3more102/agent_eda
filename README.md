@@ -29,6 +29,9 @@ eda
 ```
 
 Setup creates the runtime and all twelve isolated EDA tool environments,
+registers the Agent-EDA tool plugins and the BoltzPCB persona into the
+profile, syncs the bundled skills, and records `main` as the update channel
+so `eda update` follows the latest commits.
 Open a new terminal after setup to use `eda` from any directory.
 To select this checkout explicitly in an existing shell, use:
 
