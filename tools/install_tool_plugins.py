@@ -18,6 +18,8 @@ PLUGIN_NAMES = (
     "nxp_model_acquirer",
     "st_model_acquirer",
     "ti_model_acquirer",
+    "onsemi_model_acquirer",
+    "generic_model_acquirer",
 )
 PLUGIN_FILES = {
     "eda_component_workflows": ("__init__.py", "plugin.yaml", "tools.py"),
@@ -29,6 +31,8 @@ PLUGIN_FILES = {
     "nxp_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
     "st_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
     "ti_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py"),
+    "onsemi_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py", "service.py", "status.py"),
+    "generic_model_acquirer": ("__init__.py", "plugin.yaml", "tools.py", "service.py", "status.py"),
 }
 
 

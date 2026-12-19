@@ -47,8 +47,10 @@ Call only the matching available acquisition tool:
 - Analog Devices → `acquire_adi_model`
 - NXP → `acquire_nxp_model`
 - STMicroelectronics → `acquire_st_model`
+- onsemi → `acquire_onsemi_model`
+- Any other vendor → search the web for candidate download URLs, then verify and save with `fetch_spice_model_from_urls` (it decides acceptance by content only)
 
-Use a format supported by that tool and compatible with the intended simulator. If the matching tool is unavailable, report the blocker instead of pretending another vendor tool can retrieve the model.
+Use a format supported by that tool and compatible with the intended simulator. If the matching tool is unavailable, report the blocker instead of pretending another vendor tool can retrieve the model. If every generic candidate is rejected by content verification, report the blocker with the tool's reason codes instead of substituting an unverified file.
 
 ### 3. Handle Vendor Access Requirements
 
