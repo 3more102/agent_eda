@@ -92,8 +92,12 @@ def _ensure_required_array(node: dict[str, Any]) -> dict[str, Any]:
     props = node.get("properties")
     req = node.get("required")
     if isinstance(req, list):
-        if isinstance(props, dict):
-            node["required"] = [r for r in req if r in props]
+        # Required entries are unique property names, never arbitrary JSON values.
+        # Preserve their order and required-only constraints without a properties map.
+        node["required"] = list(dict.fromkeys(
+            r for r in req
+            if isinstance(r, str) and (not isinstance(props, dict) or r in props)
+        ))
     else:
         node["required"] = []
     return node
