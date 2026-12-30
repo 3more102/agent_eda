@@ -104,7 +104,7 @@ def _fill_missing_type(node: dict[str, Any]) -> dict[str, Any]:
 
     A type list collapses to its first concrete member; otherwise
     ``properties``/``required``/``additionalProperties`` → object,
-    ``items``/``prefixItems`` → array, ``enum`` → type of its first value,
+    ``items``/``prefixItems`` → array, ``enum`` → type of its first surviving value,
     else ``string`` (safest scalar). A bare ``if``/``then``/``else`` node
     constrains whatever instance it is attached to rather than describing
     its own type, so it is left untyped instead of defaulting to ``string``.
@@ -121,7 +121,10 @@ def _fill_missing_type(node: dict[str, Any]) -> dict[str, Any]:
     elif "items" in node or "prefixItems" in node:
         inferred = "array"
     elif isinstance(node.get("enum"), list) and node["enum"]:
-        sample = node["enum"][0]
+        # Infer from the values which Rule 3 will retain. In particular a
+        # leading null/empty string cannot turn a numeric or boolean enum into
+        # a string schema after those entries are removed.
+        sample = next((v for v in node["enum"] if v is not None and v != ""), None)
         inferred = next((t for cls, t in _ENUM_SAMPLE_TYPES if isinstance(sample, cls)), "string")
     elif "if" in node or "then" in node or "else" in node:
         return node
