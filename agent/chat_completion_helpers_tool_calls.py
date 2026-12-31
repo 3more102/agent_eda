@@ -74,7 +74,13 @@ class _ToolCallAccumulator:
         if isinstance(tc_id, int):  # Poolside sends integer ids
             tc_id = str(tc_id)
 
-        self._active_slot_by_idx.setdefault(raw_idx, raw_idx)
+        if raw_idx not in self._active_slot_by_idx:
+            # A synthetic slot allocated for an earlier reused index can be
+            # occupied before this genuine provider index first appears.
+            # Keep that earlier call's arguments and notification state intact.
+            self._active_slot_by_idx[raw_idx] = (
+                max(self.acc, default=-1) + 1 if raw_idx in self.acc else raw_idx
+            )
         if (
             delta_id and raw_idx in self._last_id_at_idx and delta_id != self._last_id_at_idx[raw_idx]
             and self._starts_new_call(tc_delta, self._active_slot_by_idx[raw_idx])
