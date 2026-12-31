@@ -64,6 +64,31 @@ _POINTER_INDEX = re.compile(r"0|[1-9][0-9]*")
 _BAD_POINTER_ESCAPE = re.compile(r"~(?![01])")
 
 
+def local_schema_ref_target(root_schema: Any, ref: Any) -> dict | None:
+    """Return the object at a document-local JSON pointer, without following nested refs."""
+    if not isinstance(root_schema, dict) or not isinstance(ref, str) or not ref.startswith("#"):
+        return None
+    # A $ref is a URI reference: percent-decode the fragment, then read it as a JSON Pointer.
+    pointer = unquote(ref[1:])
+    if pointer and not pointer.startswith("/"):
+        return None  # a plain-name anchor such as "#Address", not a pointer
+
+    target: Any = root_schema
+    for raw_token in pointer.split("/")[1:]:
+        if _BAD_POINTER_ESCAPE.search(raw_token):
+            return None
+        token = raw_token.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and token in target:
+            target = target[token]
+        elif (isinstance(target, list) and _POINTER_INDEX.fullmatch(token)
+              and len(token) <= len(str(len(target))) and int(token) < len(target)):
+            # Array indexes must be canonical decimal (not negative or zero-padded).
+            target = target[int(token)]
+        else:
+            return None
+    return target if isinstance(target, dict) else None
+
+
 def resolve_local_schema_ref(schema: Any, root_schema: Any, seen_refs: set[str] | None = None) -> Any:
     """Follow a document-local ``$ref`` in *schema* against *root_schema*, for dispatch-time
     decisions (argument coercion, key unrenaming). Remote, malformed or dangling refs come back
@@ -72,29 +97,13 @@ def resolve_local_schema_ref(schema: Any, root_schema: Any, seen_refs: set[str] 
         return schema
 
     ref = schema.get("$ref")
-    if not isinstance(ref, str) or not ref.startswith("#"):
+    if not isinstance(ref, str):
         return schema
-    # A $ref is a URI reference: percent-decode the fragment, then read it as a JSON Pointer.
-    pointer = unquote(ref[1:])
-    if pointer and not pointer.startswith("/"):
-        return schema  # a plain-name anchor such as "#Address", not a pointer
     seen = seen_refs or set()
     if ref in seen:
         return schema
-
-    target: Any = root_schema
-    for raw_token in pointer.split("/")[1:]:
-        if _BAD_POINTER_ESCAPE.search(raw_token):
-            return schema
-        token = raw_token.replace("~1", "/").replace("~0", "~")
-        if isinstance(target, dict) and token in target:
-            target = target[token]
-        elif isinstance(target, list) and _POINTER_INDEX.fullmatch(token) and int(token) < len(target):
-            # Path refs can pass through arrays, e.g. zod-to-json-schema's "#/properties/a/anyOf/0".
-            target = target[int(token)]
-        else:
-            return schema
-    if not isinstance(target, dict):
+    target = local_schema_ref_target(root_schema, ref)
+    if target is None:
         return schema
 
     resolved = resolve_local_schema_ref(target, root_schema, seen | {ref})

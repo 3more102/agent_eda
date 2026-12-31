@@ -13,7 +13,7 @@ import logging
 import math
 from typing import Any, Dict, List, Optional
 
-from tools.schema_sanitizer import _normalize_type_array
+from tools.schema_sanitizer import _normalize_type_array, local_schema_ref_target
 
 logger = logging.getLogger(__name__)
 
@@ -138,19 +138,6 @@ _EMPTY_OBJECT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 _MAX_REF_EXPANSIONS = 256
 
 
-def _resolve_local_ref(root: dict[str, Any], ref: str) -> Optional[dict[str, Any]]:
-    """Resolve a same-document JSON pointer (``#/$defs/Foo``) against *root*."""
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        return None
-    node: Any = root
-    for raw_part in ref[2:].split("/"):
-        part = raw_part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(node, dict) or part not in node:
-            return None
-        node = node[part]
-    return node if isinstance(node, dict) else None
-
-
 def _inline_refs(node: Any, root: dict[str, Any], budget: list[int], stack: tuple = ()) -> Any:
     """Recursively inline same-document ``$ref`` nodes; ``ValueError`` on an unresolvable
     or circular reference or an exhausted budget (the caller then keeps the original)."""
@@ -166,7 +153,7 @@ def _inline_refs(node: Any, root: dict[str, Any], budget: list[int], stack: tupl
     budget[0] -= 1
     if budget[0] < 0:
         raise ValueError("$ref expansion budget exhausted")
-    target = _resolve_local_ref(root, ref)
+    target = local_schema_ref_target(root, ref)
     if target is None:
         raise ValueError(f"unresolvable $ref {ref!r}")
     inlined = _inline_refs(target, root, budget, stack + (ref,))
